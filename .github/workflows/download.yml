@@ -20,15 +20,25 @@ jobs:
           python-version: "3.12"
 
       - name: Get previous data from the release (if any)
-        run: gh release download data --pattern tvl_cache.jsonl --repo "$GITHUB_REPOSITORY" || true
+        run: |
+          gh release download data --pattern tvl_cache.jsonl --repo "$GITHUB_REPOSITORY" || true
+          gh release download data --pattern tvl_mcap.jsonl --repo "$GITHUB_REPOSITORY" || true
 
-      - name: Download data
+      - name: Download TVL and prices (DefiLlama)
         env:
-          TVL_MAX_MINUTES: "330"
+          TVL_MAX_MINUTES: "170"
         run: python tvl_backtest.py download
 
-      - name: Publish data file in the release
+      - name: Download daily market caps (CoinMarketCap)
+        env:
+          TVL_MAX_MINUTES: "150"
+        run: python tvl_backtest.py mcap
+        continue-on-error: true
+
+      - name: Publish data files in the release
         if: always()
         run: |
-          gh release view data --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create data --repo "$GITHUB_REPOSITORY" --title "TVL data" --notes "Latest TVL data file"
-          gh release upload data tvl_cache.jsonl --clobber --repo "$GITHUB_REPOSITORY"
+          gh release view data --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create data --repo "$GITHUB_REPOSITORY" --title "TVL data" --notes "Latest TVL data files"
+          for f in tvl_cache.jsonl tvl_mcap.jsonl; do
+            if [ -f "$f" ]; then gh release upload data "$f" --clobber --repo "$GITHUB_REPOSITORY"; fi
+          done
