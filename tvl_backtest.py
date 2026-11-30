@@ -1,19 +1,27 @@
 # tvl_backtest.py
-# Backtest of two TVL based signals over all coins on DefiLlama.
+# Backtest of TVL based signals over all coins on DefiLlama.
 # Signal A: TVL change over N days >= threshold  -> long
 # Signal B: price/TVL below k * its own recent geometric mean -> long
+# Signal C: same as B but with the real daily market cap from CoinMarketCap
 # Stdlib only. Works with pypy3. No f-strings.
 #
-# Two modes:
-#   python tvl_backtest.py download   -> only downloads data into tvl_cache.jsonl
-#                                        (this is what GitHub runs; resumes from the cache)
-#   pypy3 tvl_backtest.py             -> backtest only, reads tvl_cache.jsonl, no internet
-# On the phone put tvl_cache.jsonl in /storage/emulated/0/Download/
+# Modes:
+#   python tvl_backtest.py download   -> downloads TVL + price (DefiLlama) into tvl_cache.jsonl
+#   python tvl_backtest.py mcap       -> downloads daily market cap (CoinMarketCap) into tvl_mcap.jsonl
+#                                        (needs tvl_cache.jsonl first). Both resume from their files.
+#   pypy3 tvl_backtest.py             -> backtest only, reads the files, no internet
+#   pypy3 tvl_backtest.py control     -> SEPARATE control test: TVL signals vs price-only twins,
+#                                        plus median and without-top-10-trades columns
+#   pypy3 tvl_backtest.py cmctest [YYYYMMDD]
+#                                     -> small test of one CoinMarketCap snapshot page
+# On the phone put tvl_cache.jsonl and tvl_mcap.jsonl in /storage/emulated/0/Download/
 
 import csv
+import datetime
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -32,6 +40,8 @@ A_THRESHOLDS = [0.10, 0.20, 0.30, 0.50]
 B_WINDOWS = [60, 90, 180]
 B_FACTORS = [0.50, 0.70, 0.85]
 TOP_SHOW = 15
+MAX_DAILY_JUMP = 20.0     # a day-to-day price change bigger than this factor (up or down) is a data error; 0 = off
+CMC_CHUNK_DAYS = 365     # days per request for CoinMarketCap daily history
 MAX_MINUTES = float(os.environ.get("TVL_MAX_MINUTES", "0"))  # 0 = no limit (used by GitHub)
 # ----------------------------------------
 
@@ -70,8 +80,10 @@ def load_groups():
             continue
         g = groups.get(gid)
         if g is None:
-            g = {"slugs": [], "tvl": 0.0}
+            g = {"slugs": [], "tvl": 0.0, "cmc": None}
             groups[gid] = g
+        if not g["cmc"] and p.get("cmcId"):
+            g["cmc"] = str(p.get("cmcId"))
         g["slugs"].append(p["slug"])
         g["tvl"] += float(p.get("tvl") or 0)
     ids = sorted(groups, key=lambda x: -groups[x]["tvl"])
@@ -190,6 +202,165 @@ def download_all(ids, groups, cache_path):
     return done
 
 
+def fetch_text(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.status, r.read().decode("utf-8", "replace")
+
+
+def analyze_cmc_html(html):
+    out = {}
+    out["size_kb"] = len(html) // 1024
+    out["has_next_data"] = ("__NEXT_DATA__" in html)
+    ids = re.findall(r"/img/coins/\d+x\d+/(\d+)\.png", html)
+    out["coin_ids_in_html"] = len(set(ids))
+    out["first_ids"] = list(dict.fromkeys(ids))[:10]
+    out["dollar_values"] = len(re.findall(r"\$[\d,]+\.\d\d", html))
+    for key in ("marketCap", "circulatingSupply", "cmcRank", "totalSupply"):
+        out["json_" + key] = html.count('"' + key + '"')
+    m = re.search(r'"(marketCap|circulatingSupply)"', html)
+    out["json_snippet"] = html[max(0, m.start() - 150): m.start() + 250] if m else ""
+    return out
+
+
+def cmc_test(date):
+    url = "https://coinmarketcap.com/historical/%s/" % date
+    print("Fetching: " + url)
+    try:
+        status, html = fetch_text(url)
+    except Exception as e:
+        print("FAILED: " + str(e))
+        return
+    path = os.path.join(OUT_DIR, "cmc_test_%s.html" % date)
+    with open(path, "w") as f:
+        f.write(html)
+    print("HTTP status: %s | saved raw page: %s" % (status, path))
+    a = analyze_cmc_html(html)
+    print("page size (KB): %d" % a["size_kb"])
+    print("has __NEXT_DATA__ block: %s" % a["has_next_data"])
+    print("distinct coin ids found (from icons): %d" % a["coin_ids_in_html"])
+    print("first ids: %s" % a["first_ids"])
+    print("dollar amounts found in page text: %d" % a["dollar_values"])
+    print("JSON keys count: marketCap=%d circulatingSupply=%d cmcRank=%d totalSupply=%d" %
+          (a["json_marketCap"], a["json_circulatingSupply"], a["json_cmcRank"], a["json_totalSupply"]))
+    if a["json_snippet"]:
+        print("--- snippet around first JSON key ---")
+        print(a["json_snippet"])
+        print("--- end snippet ---")
+    print("Send me these lines (everything above) to decide the next step.")
+
+
+def parse_day(ts):
+    # "2025-05-06T00:00:00.000Z" -> days since 1970-01-01
+    return datetime.date(int(ts[0:4]), int(ts[5:7]), int(ts[8:10])).toordinal() - 719163
+
+
+def cmc_mcap_days(cid, first_day, last_day):
+    # CoinMarketCap daily candle of day d closes at the end of day d,
+    # so it is stored under index d+1 (the start of the next day) to avoid looking ahead.
+    out = {}
+    start = first_day - 1
+    while start <= last_day:
+        end = min(start + CMC_CHUNK_DAYS, last_day)
+        url = ("https://api.coinmarketcap.com/data-api/v3/cryptocurrency/historical"
+               "?id=%s&convertId=2781&timeStart=%d&timeEnd=%d"
+               % (cid, start * 86400, (end + 1) * 86400 - 1))
+        d = get_json(url)
+        quotes = ((d or {}).get("data") or {}).get("quotes") or []
+        for q in quotes:
+            qq = q.get("quote") or {}
+            mc = qq.get("marketCap")
+            to = q.get("timeOpen")
+            if mc and to:
+                out[parse_day(to) + 1] = float(mc)
+        start = end + 1
+        time.sleep(SLEEP)
+    return out
+
+
+def mcap_all(ids, groups, tvl_done, path):
+    done = load_cache(path)
+    f = open(path, "a")
+    failed = 0
+    nocmc = 0
+    total = len(ids)
+    t0 = time.time()
+    for k, gid in enumerate(ids):
+        rec = tvl_done.get(gid)
+        if not rec or rec.get("skip") or gid in done:
+            continue
+        cid = groups[gid].get("cmc")
+        if not cid:
+            nocmc += 1
+            continue
+        if MAX_MINUTES and (time.time() - t0) > MAX_MINUTES * 60:
+            print("Time budget reached. Run again to continue.")
+            break
+        try:
+            n = len(rec["P"])
+            d0 = rec["d0"]
+            days = cmc_mcap_days(cid, d0, d0 + n - 1)
+        except RuntimeError:
+            failed += 1
+            print("[%d/%d] %s FAILED (will retry next run)" % (k + 1, total, gid))
+            continue
+        M = [None] * n
+        cnt = 0
+        for day, v in days.items():
+            i = day - d0
+            if 0 <= i < n:
+                M[i] = float("%.8g" % v)
+                cnt += 1
+        if cnt >= MIN_COMMON_DAYS // 2:
+            out = {"id": gid, "d0": d0, "cmc": cid, "M": M}
+        else:
+            out = {"id": gid, "skip": 1}
+        f.write(json.dumps(out) + "\n")
+        f.flush()
+        print("[%d/%d] %s market cap days: %d" % (k + 1, total, gid, cnt))
+    f.close()
+    print("Coins without a CoinMarketCap id: %d" % nocmc)
+    if failed:
+        print("Failed coins: %d. Run again to retry them." % failed)
+
+
+def clean_price(P):
+    # Splits the series where the price jumps by more than MAX_DAILY_JUMP in one day
+    # and keeps only the longest clean piece. Returns (new list, number of points removed).
+    if not MAX_DAILY_JUMP:
+        return P, 0
+    n = len(P)
+    segs = []
+    start = None
+    last = None
+    cnt = 0
+    for i in range(n):
+        v = P[i]
+        if v is None:
+            continue
+        if last is not None and (v / last > MAX_DAILY_JUMP or v / last < 1.0 / MAX_DAILY_JUMP):
+            segs.append((cnt, start, i - 1))
+            start = None
+            cnt = 0
+        if start is None:
+            start = i
+        cnt += 1
+        last = v
+    if start is not None:
+        segs.append((cnt, start, n - 1))
+    if len(segs) <= 1:
+        return P, 0
+    best = max(segs)
+    out = [None] * n
+    kept = 0
+    for i in range(best[1], best[2] + 1):
+        out[i] = P[i]
+        if P[i] is not None:
+            kept += 1
+    total = sum(1 for v in P if v is not None)
+    return out, total - kept
+
+
 def run(sig, P, H):
     n = len(P)
     i = 0
@@ -248,26 +419,45 @@ def add(res, key, r):
             e[4] += 1
 
 
-def backtest(recs):
+def backtest(recs, mcaps):
     res = {}
-    base = {}
+    base_all = {}
+    base_c = {}
     for H in HOLDS:
-        base[H] = [0, 0.0]
-    ncoins = 0
+        base_all[H] = [0, 0.0]
+        base_c[H] = [0, 0.0]
+    info = {"coins": 0, "glitch_coins": 0, "removed": 0, "mcap_coins": 0}
     for rec in recs:
         if rec.get("skip"):
             continue
-        P = rec["P"]
+        P, removed = clean_price(rec["P"])
+        if removed:
+            info["glitch_coins"] += 1
+            info["removed"] += removed
+        if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+            continue
         T = rec["T"]
         n = len(P)
-        ncoins += 1
+        info["coins"] += 1
+        mrec = mcaps.get(rec["id"])
+        M = None
+        if mrec and not mrec.get("skip") and len(mrec["M"]) == n:
+            M = mrec["M"]
+            info["mcap_coins"] += 1
         for H in HOLDS:
+            bs = 0.0
+            bc = 0
             for j in range(n - H):
                 a = P[j]
                 b = P[j + H]
                 if a is not None and b is not None:
-                    base[H][0] += 1
-                    base[H][1] += b * (1 - FEE) / (a * (1 + FEE)) - 1
+                    bc += 1
+                    bs += b * (1 - FEE) / (a * (1 + FEE)) - 1
+            base_all[H][0] += bc
+            base_all[H][1] += bs
+            if M is not None:
+                base_c[H][0] += bc
+                base_c[H][1] += bs
         # signal A
         for N in A_LOOKBACKS:
             chg = [None] * n
@@ -280,48 +470,75 @@ def backtest(recs):
                 sig = [(c is not None and c >= thr) for c in chg]
                 for H in HOLDS:
                     add(res, ("A", N, thr, H), run(sig, P, H))
-        # signal B
+        # signal B (price / TVL)
         R = [None] * n
         for i in range(n):
             if P[i] is not None and T[i] is not None:
                 R[i] = math.log(P[i] / T[i])
         for W in B_WINDOWS:
-            M = roll_mean(R, W)
+            Mn = roll_mean(R, W)
             for kf in B_FACTORS:
                 lk = math.log(kf)
-                sig = [(R[i] is not None and M[i] is not None and R[i] <= M[i] + lk)
+                sig = [(R[i] is not None and Mn[i] is not None and R[i] <= Mn[i] + lk)
                        for i in range(n)]
                 for H in HOLDS:
                     add(res, ("B", W, kf, H), run(sig, P, H))
-    return res, base, ncoins
+        # signal C (market cap / TVL)
+        if M is not None:
+            R2 = [None] * n
+            for i in range(n):
+                if M[i] is not None and M[i] > 0 and T[i] is not None and T[i] > 0:
+                    R2[i] = math.log(M[i] / T[i])
+            for W in B_WINDOWS:
+                Mn = roll_mean(R2, W)
+                for kf in B_FACTORS:
+                    lk = math.log(kf)
+                    sig = [(R2[i] is not None and Mn[i] is not None and R2[i] <= Mn[i] + lk)
+                           for i in range(n)]
+                    for H in HOLDS:
+                        add(res, ("C", W, kf, H), run(sig, P, H))
+    return res, base_all, base_c, info
 
 
 def label(key):
     if key[0] == "A":
         return "TVLchg N=%d thr=%d%% hold=%d" % (key[1], int(round(key[2] * 100)), key[3])
-    return "P/TVL W=%d k=%.2f hold=%d" % (key[1], key[2], key[3])
+    if key[0] == "B":
+        return "P/TVL W=%d k=%.2f hold=%d" % (key[1], key[2], key[3])
+    return "MCap/TVL W=%d k=%.2f hold=%d" % (key[1], key[2], key[3])
 
 
-def report(res, base, ncoins):
+def report(res, base_all, base_c, info):
     bavg = {}
-    for H in HOLDS:
-        c, s = base[H]
-        bavg[H] = (s / c) if c else 0.0
+    for name, bb in (("all", base_all), ("c", base_c)):
+        bavg[name] = {}
+        for H in HOLDS:
+            c, s = bb[H]
+            bavg[name][H] = (s / c) if c else 0.0
     rows = []
     for key, e in res.items():
         if e[0] == 0:
             continue
+        bn = "c" if key[0] == "C" else "all"
         avg = e[1] / e[0]
-        edge = avg - bavg[key[3]]
+        b = bavg[bn][key[3]]
         rows.append((key, e[0], e[3], e[4], 100.0 * e[2] / e[0],
-                     100 * avg, 100 * bavg[key[3]], 100 * edge))
+                     100 * avg, 100 * b, 100 * (avg - b)))
     print("")
-    print("Coins used: %d | fee per side: %.2f%% | min trades per coin: %d"
-          % (ncoins, FEE * 100, MIN_TRADES_PER_COIN))
+    print("Coins used: %d | coins with market cap data: %d | fee per side: %.2f%% | min trades per coin: %d"
+          % (info["coins"], info["mcap_coins"], FEE * 100, MIN_TRADES_PER_COIN))
+    print("Price cleaning (jump > %.0fx in one day): coins affected %d, price points removed %d"
+          % (MAX_DAILY_JUMP, info["glitch_coins"], info["removed"]))
     print("avg% = mean return per trade; base% = mean return of ANY entry day with same hold;")
     print("edge% = avg% - base%; coins = coins with enough trades; prof = of them, coins with positive mean")
-    for sg, title in (("A", "SIGNAL A: TVL change"), ("B", "SIGNAL B: price/TVL (market cap to TVL proxy)")):
+    print("Signal C is compared with the base of ONLY the coins that have market cap data.")
+    titles = (("A", "SIGNAL A: TVL change"),
+              ("B", "SIGNAL B: price/TVL (market cap proxy)"),
+              ("C", "SIGNAL C: real market cap/TVL (CoinMarketCap)"))
+    for sg, title in titles:
         sub = [r for r in rows if r[0][0] == sg]
+        if not sub:
+            continue
         sub.sort(key=lambda r: -r[7])
         print("")
         print("=== " + title + " (sorted by edge) ===")
@@ -334,30 +551,202 @@ def report(res, base, ncoins):
     with open(path, "w", newline="") as f:
         wr = csv.writer(f)
         wr.writerow(["setting", "n", "coins", "prof", "win_pct", "avg_pct", "base_pct", "edge_pct"])
-        for r in sorted(rows, key=lambda r: -r[7]):
-            wr.writerow([label(r[0]), r[1], r[2], r[3], "%.2f" % r[4],
+        for r in sorted(rows, key=lambda r: (r[0][0], -r[7])):
+            wr.writerow([r[0][0] + " " + label(r[0]), r[1], r[2], r[3], "%.2f" % r[4],
                          "%.3f" % r[5], "%.3f" % r[6], "%.3f" % r[7]])
     print("")
     print("All settings saved to: " + path)
 
 
+def run_list(sig, P, H):
+    n = len(P)
+    i = 0
+    out = []
+    lim = n - 1 - H
+    while i < lim:
+        if sig[i]:
+            pe = P[i + 1]
+            px = P[i + 1 + H]
+            if pe is not None and px is not None:
+                out.append(px * (1 - FEE) / (pe * (1 + FEE)) - 1)
+                i += 1 + H
+                continue
+        i += 1
+    return out
+
+
+def add_list(res, key, rets):
+    e = res.get(key)
+    if e is None:
+        e = {"r": [], "coins": 0, "prof": 0}
+        res[key] = e
+    e["r"].extend(rets)
+    if len(rets) >= MIN_TRADES_PER_COIN:
+        e["coins"] += 1
+        if sum(rets) > 0:
+            e["prof"] += 1
+
+
+def list_stats(rets):
+    n = len(rets)
+    if n == 0:
+        return None
+    sr = sorted(rets)
+    avg = sum(sr) / n
+    if n % 2:
+        med = sr[n // 2]
+    else:
+        med = (sr[n // 2 - 1] + sr[n // 2]) / 2.0
+    k = min(10, n)
+    ex10 = (sum(sr) - sum(sr[-k:])) / (n - k) if n > k else None
+    return n, 100 * avg, 100 * med, (100 * ex10 if ex10 is not None else None)
+
+
+def fmt(v):
+    return "%7.2f" % v if v is not None else "    n/a"
+
+
+def control_mode(recs):
+    res = {}
+    base = {}
+    for H in HOLDS:
+        base[H] = [0, 0.0]
+    ncoins = 0
+    for rec in recs:
+        if rec.get("skip"):
+            continue
+        P, removed = clean_price(rec["P"])
+        if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+            continue
+        T = rec["T"]
+        n = len(P)
+        ncoins += 1
+        for H in HOLDS:
+            for j in range(n - H):
+                a = P[j]
+                b = P[j + H]
+                if a is not None and b is not None:
+                    base[H][0] += 1
+                    base[H][1] += b * (1 - FEE) / (a * (1 + FEE)) - 1
+        # A (TVL change) and K (price change, same rule)
+        for N in A_LOOKBACKS:
+            chg = [None] * n
+            pch = [None] * n
+            for i in range(N, n):
+                if T[i] is not None and T[i - N] is not None:
+                    chg[i] = T[i] / T[i - N] - 1
+                if P[i] is not None and P[i - N] is not None:
+                    pch[i] = P[i] / P[i - N] - 1
+            for thr in A_THRESHOLDS:
+                sa = [(c is not None and c >= thr) for c in chg]
+                sk = [(c is not None and c >= thr) for c in pch]
+                for H in HOLDS:
+                    add_list(res, ("A", N, thr, H), run_list(sa, P, H))
+                    add_list(res, ("K", N, thr, H), run_list(sk, P, H))
+        # B (price/TVL cheap) and L (price alone cheap, same rule)
+        R = [None] * n
+        LP = [None] * n
+        for i in range(n):
+            if P[i] is not None:
+                LP[i] = math.log(P[i])
+                if T[i] is not None:
+                    R[i] = math.log(P[i] / T[i])
+        for W in B_WINDOWS:
+            Mb = roll_mean(R, W)
+            Ml = roll_mean(LP, W)
+            for kf in B_FACTORS:
+                lk = math.log(kf)
+                sb = [(R[i] is not None and Mb[i] is not None and R[i] <= Mb[i] + lk) for i in range(n)]
+                sl = [(LP[i] is not None and Ml[i] is not None and LP[i] <= Ml[i] + lk) for i in range(n)]
+                for H in HOLDS:
+                    add_list(res, ("B", W, kf, H), run_list(sb, P, H))
+                    add_list(res, ("L", W, kf, H), run_list(sl, P, H))
+    print("")
+    print("CONTROL TEST | coins used: %d | fee per side: %.2f%%" % (ncoins, FEE * 100))
+    print("base% (any entry day): " + "  ".join(
+        "hold %d: %.2f" % (H, 100 * base[H][1] / base[H][0]) for H in HOLDS if base[H][0]))
+    print("A = TVL rises; K = PRICE rises by the same amount (control).")
+    print("B = price/TVL cheap; L = PRICE alone cheap by the same amount (control).")
+    print("med = median trade return; ex10 = mean without the 10 best trades. All in %.")
+    rows = []
+    for first, second, title, mk in (("A", "K", "A (TVL) vs K (price control)", 1),
+                                      ("B", "L", "B (price/TVL) vs L (price control)", 2)):
+        print("")
+        print("=== " + title + " ===")
+        print("%-26s %6s %6s %7s %7s %7s %7s %7s %7s %7s" %
+              ("setting", "n_1", "n_2", "avg_1", "avg_2", "1-2", "med_1", "med_2", "ex10_1", "ex10_2"))
+        keys = sorted(k for k in res if k[0] == first)
+        for k1 in keys:
+            k2 = (second,) + k1[1:]
+            s1 = list_stats(res[k1]["r"])
+            s2 = list_stats(res[k2]["r"]) if k2 in res else None
+            if s1 is None:
+                continue
+            if first == "A":
+                name = "N=%d thr=%d%% hold=%d" % (k1[1], int(round(k1[2] * 100)), k1[3])
+            else:
+                name = "W=%d k=%.2f hold=%d" % (k1[1], k1[2], k1[3])
+            a2 = s2[1] if s2 else None
+            diff = (s1[1] - a2) if a2 is not None else None
+            print("%-26s %6d %6s %s %s %s %s %s %s %s" %
+                  (name, s1[0], (str(s2[0]) if s2 else "0"), fmt(s1[1]), fmt(a2), fmt(diff),
+                   fmt(s1[2]), fmt(s2[2] if s2 else None), fmt(s1[3]), fmt(s2[3] if s2 else None)))
+            rows.append([first + " vs " + second, name, s1[0], (s2[0] if s2 else 0),
+                         "%.3f" % s1[1], ("%.3f" % a2) if a2 is not None else "",
+                         "%.3f" % s1[2], ("%.3f" % s2[2]) if s2 else "",
+                         ("%.3f" % s1[3]) if s1[3] is not None else "",
+                         ("%.3f" % s2[3]) if (s2 and s2[3] is not None) else ""])
+    path = os.path.join(OUT_DIR, "tvl_control.csv")
+    with open(path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["pair", "setting", "n_signal", "n_control", "avg_signal", "avg_control",
+                     "med_signal", "med_control", "ex10_signal", "ex10_control"])
+        for r in rows:
+            wr.writerow(r)
+    print("")
+    print("Saved: " + path)
+
+
 def main():
     cache_path = os.path.join(OUT_DIR, "tvl_cache.jsonl")
+    mcap_path = os.path.join(OUT_DIR, "tvl_mcap.jsonl")
     mode = sys.argv[1] if len(sys.argv) > 1 else "backtest"
+    if mode == "cmctest":
+        cmc_test(sys.argv[2] if len(sys.argv) > 2 else "20250513")
+        return
+    if mode == "control":
+        if not os.path.exists(cache_path):
+            print("Data file not found: " + cache_path)
+            return
+        control_mode(list(load_cache(cache_path).values()))
+        return
     if mode == "download":
         ids, groups = load_groups()
         print("Coins to process: %d" % len(ids))
         download_all(ids, groups, cache_path)
         print("Download step finished. File: " + cache_path)
         return
+    if mode == "mcap":
+        if not os.path.exists(cache_path):
+            print("Run the download mode first: " + cache_path + " not found.")
+            return
+        ids, groups = load_groups()
+        have = sum(1 for g in ids if groups[g].get("cmc"))
+        print("Coins with a CoinMarketCap id: %d of %d" % (have, len(ids)))
+        if have == 0:
+            print("The DefiLlama list gave no cmcId field, so coins cannot be matched. Stopping.")
+            return
+        mcap_all(ids, groups, load_cache(cache_path), mcap_path)
+        print("Market cap step finished. File: " + mcap_path)
+        return
     if not os.path.exists(cache_path):
         print("Data file not found: " + cache_path)
         print("Download it first (GitHub) and put it in that folder.")
         return
     done = load_cache(cache_path)
-    recs = list(done.values())
-    res, base, ncoins = backtest(recs)
-    report(res, base, ncoins)
+    mcaps = load_cache(mcap_path) if os.path.exists(mcap_path) else {}
+    res, base_all, base_c, info = backtest(list(done.values()), mcaps)
+    report(res, base_all, base_c, info)
 
 
 if __name__ == "__main__":
