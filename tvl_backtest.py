@@ -5,17 +5,22 @@
 # Signal C: same as B but with the real daily market cap from CoinMarketCap
 # Stdlib only. Works with pypy3. No f-strings.
 #
-# Modes:
-#   python tvl_backtest.py download   -> downloads TVL + price (DefiLlama) into tvl_cache.jsonl
-#   python tvl_backtest.py mcap       -> downloads daily market cap (CoinMarketCap) into tvl_mcap.jsonl
-#                                        (needs tvl_cache.jsonl first). Both resume from their files.
-#   pypy3 tvl_backtest.py             -> backtest only, reads the files, no internet
-#   pypy3 tvl_backtest.py control     -> SEPARATE control test: TVL signals vs price-only twins,
-#                                        plus median and without-top-10-trades columns
-#   pypy3 tvl_backtest.py cmctest [YYYYMMDD]
-#                                     -> small test of one CoinMarketCap snapshot page
-# On the phone put tvl_cache.jsonl and tvl_mcap.jsonl in /storage/emulated/0/Download/
+# Modes (python on GitHub, pypy3 on the phone):
+#   download            -> NEW raw download from DefiLlama into tvl_raw.jsonl: full TVL series, full price
+#                          series, a reason for every coin that cannot be used. Resumes from the file.
+#   cmc                 -> daily close price and market cap from CoinMarketCap into tvl_cmc.jsonl
+#                          (needs tvl_raw.jsonl). Used to fill price gaps/history and for signal C.
+#   futures             -> builds futures_list.json from Binance public data (first month of USDT
+#                          perpetual futures per coin) for the futures-only short test
+#   coverage            -> report: why coins are unusable, first TVL / price dates, rescued coins
+#   (no argument)       -> backtest from the files, no internet
+#   control             -> SEPARATE control test: TVL signals vs price-only twins
+#   short               -> SEPARATE short-side test + robustness (loss cap, stop-loss) + futures-only
+#   download-legacy / mcap / cmctest -> older modes (tvl_cache.jsonl, tvl_mcap.jsonl), kept as they were
+# If tvl_raw.jsonl exists the backtest uses it (plus tvl_cmc.jsonl); otherwise the older files.
+# On the phone put the files in /storage/emulated/0/Download/
 
+import collections
 import csv
 import datetime
 import json
@@ -42,6 +47,8 @@ B_FACTORS = [0.50, 0.70, 0.85]
 TOP_SHOW = 15
 MAX_DAILY_JUMP = 20.0     # a day-to-day price change bigger than this factor (up or down) is a data error; 0 = off
 CMC_CHUNK_DAYS = 365     # days per request for CoinMarketCap daily history
+STOPS = [0.2, 0.5]        # short stop-loss tests (price rises this much above entry, checked on daily closes)
+SPIKE_FACTOR = 0         # 0 = off. 3 = also remove one-day price spikes 3x away from BOTH neighbours (test showed it matters)
 MAX_MINUTES = float(os.environ.get("TVL_MAX_MINUTES", "0"))  # 0 = no limit (used by GitHub)
 # ----------------------------------------
 
@@ -80,7 +87,7 @@ def load_groups():
             continue
         g = groups.get(gid)
         if g is None:
-            g = {"slugs": [], "tvl": 0.0, "cmc": None}
+            g = {"slugs": [], "tvl": 0.0, "cmc": None, "sym": (p.get("symbol") or "").upper()}
             groups[gid] = g
         if not g["cmc"] and p.get("cmcId"):
             g["cmc"] = str(p.get("cmcId"))
@@ -324,7 +331,7 @@ def mcap_all(ids, groups, tvl_done, path):
         print("Failed coins: %d. Run again to retry them." % failed)
 
 
-def clean_price(P):
+def _clean_jumps(P):
     # Splits the series where the price jumps by more than MAX_DAILY_JUMP in one day
     # and keeps only the longest clean piece. Returns (new list, number of points removed).
     if not MAX_DAILY_JUMP:
@@ -359,6 +366,37 @@ def clean_price(P):
             kept += 1
     total = sum(1 for v in P if v is not None)
     return out, total - kept
+
+
+def _median(v):
+    t = sorted(v)
+    n = len(t)
+    return t[n // 2] if n % 2 else (t[n // 2 - 1] + t[n // 2]) / 2.0
+
+
+def remove_spikes(P, F):
+    idx = [i for i, v in enumerate(P) if v is not None]
+    out = list(P)
+    cnt = 0
+    for k in range(2, len(idx) - 2):
+        i = idx[k]
+        prev = [P[idx[j]] for j in range(max(0, k - 3), k)]
+        nxt = [P[idx[j]] for j in range(k + 1, min(len(idx), k + 4))]
+        mp = _median(prev)
+        mn = _median(nxt)
+        v = P[i]
+        if (v / mp > F and v / mn > F) or (v / mp < 1.0 / F and v / mn < 1.0 / F):
+            out[i] = None
+            cnt += 1
+    return out, cnt
+
+
+def clean_price(P):
+    out, r1 = _clean_jumps(P)
+    if SPIKE_FACTOR:
+        out, r2 = remove_spikes(out, SPIKE_FACTOR)
+        r1 += r2
+    return out, r1
 
 
 def run(sig, P, H):
@@ -482,7 +520,10 @@ def backtest(recs, mcaps):
                 sig = [(R[i] is not None and Mn[i] is not None and R[i] <= Mn[i] + lk)
                        for i in range(n)]
                 for H in HOLDS:
-                    add(res, ("B", W, kf, H), run(sig, P, H))
+                    rr = run(sig, P, H)
+                    add(res, ("B", W, kf, H), rr)
+                    if M is not None:
+                        add(res, ("Bm", W, kf, H), rr)
         # signal C (market cap / TVL)
         if M is not None:
             R2 = [None] * n
@@ -505,6 +546,8 @@ def label(key):
         return "TVLchg N=%d thr=%d%% hold=%d" % (key[1], int(round(key[2] * 100)), key[3])
     if key[0] == "B":
         return "P/TVL W=%d k=%.2f hold=%d" % (key[1], key[2], key[3])
+    if key[0] == "Bm":
+        return "P/TVL(C coins) W=%d k=%.2f hold=%d" % (key[1], key[2], key[3])
     return "MCap/TVL W=%d k=%.2f hold=%d" % (key[1], key[2], key[3])
 
 
@@ -519,7 +562,7 @@ def report(res, base_all, base_c, info):
     for key, e in res.items():
         if e[0] == 0:
             continue
-        bn = "c" if key[0] == "C" else "all"
+        bn = "c" if key[0] in ("C", "Bm") else "all"
         avg = e[1] / e[0]
         b = bavg[bn][key[3]]
         rows.append((key, e[0], e[3], e[4], 100.0 * e[2] / e[0],
@@ -531,10 +574,11 @@ def report(res, base_all, base_c, info):
           % (MAX_DAILY_JUMP, info["glitch_coins"], info["removed"]))
     print("avg% = mean return per trade; base% = mean return of ANY entry day with same hold;")
     print("edge% = avg% - base%; coins = coins with enough trades; prof = of them, coins with positive mean")
-    print("Signal C is compared with the base of ONLY the coins that have market cap data.")
+    print("Signal C and B-on-C-coins are compared with the base of ONLY the coins that have market cap data.")
     titles = (("A", "SIGNAL A: TVL change"),
               ("B", "SIGNAL B: price/TVL (market cap proxy)"),
-              ("C", "SIGNAL C: real market cap/TVL (CoinMarketCap)"))
+              ("C", "SIGNAL C: real market cap/TVL (CoinMarketCap)"),
+              ("Bm", "SIGNAL B (price/TVL) on the SAME coins as C (like for like)"))
     for sg, title in titles:
         sub = [r for r in rows if r[0][0] == sg]
         if not sub:
@@ -707,20 +751,749 @@ def control_mode(recs):
     print("Saved: " + path)
 
 
+def run_list_short(sig, P, H):
+    n = len(P)
+    i = 0
+    out = []
+    lim = n - 1 - H
+    while i < lim:
+        if sig[i]:
+            pe = P[i + 1]
+            px = P[i + 1 + H]
+            if pe is not None and px is not None:
+                out.append((1 - FEE) - (px / pe) * (1 + FEE))
+                i += 1 + H
+                continue
+        i += 1
+    return out
+
+
+def short_stats(rets):
+    n = len(rets)
+    if n == 0:
+        return None
+    sr = sorted(rets)
+    avg = sum(sr) / n
+    if n % 2:
+        med = sr[n // 2]
+    else:
+        med = (sr[n // 2 - 1] + sr[n // 2]) / 2.0
+    return n, 100 * avg, 100 * med, 100 * sr[0]
+
+
+def short_mode(recs, mcaps):
+    res = {}
+    base = {}
+    base_c = {}
+    for H in HOLDS:
+        base[H] = [0, 0.0]
+        base_c[H] = [0, 0.0]
+    ncoins = 0
+    ncm = 0
+    for rec in recs:
+        if rec.get("skip"):
+            continue
+        P, removed = clean_price(rec["P"])
+        if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+            continue
+        T = rec["T"]
+        n = len(P)
+        ncoins += 1
+        mrec = mcaps.get(rec["id"])
+        M = None
+        if mrec and not mrec.get("skip") and len(mrec["M"]) == n:
+            M = mrec["M"]
+            ncm += 1
+        for H in HOLDS:
+            bs = 0.0
+            bc = 0
+            for j in range(n - H):
+                a = P[j]
+                b = P[j + H]
+                if a is not None and b is not None:
+                    bc += 1
+                    bs += (1 - FEE) - (b / a) * (1 + FEE)
+            base[H][0] += bc
+            base[H][1] += bs
+            if M is not None:
+                base_c[H][0] += bc
+                base_c[H][1] += bs
+        # SA: TVL falls; SK: price falls by the same amount (control)
+        for N in A_LOOKBACKS:
+            chg = [None] * n
+            pch = [None] * n
+            for i in range(N, n):
+                if T[i] is not None and T[i - N] is not None:
+                    chg[i] = T[i] / T[i - N] - 1
+                if P[i] is not None and P[i - N] is not None:
+                    pch[i] = P[i] / P[i - N] - 1
+            for thr in A_THRESHOLDS:
+                sa = [(c is not None and c <= -thr) for c in chg]
+                sk = [(c is not None and c <= -thr) for c in pch]
+                for H in HOLDS:
+                    add_list(res, ("SA", N, thr, H), run_list_short(sa, P, H))
+                    add_list(res, ("SK", N, thr, H), run_list_short(sk, P, H))
+        # SB: price/TVL expensive; SL: price alone expensive (control)
+        R = [None] * n
+        LP = [None] * n
+        for i in range(n):
+            if P[i] is not None:
+                LP[i] = math.log(P[i])
+                if T[i] is not None:
+                    R[i] = math.log(P[i] / T[i])
+        R2 = None
+        if M is not None:
+            R2 = [None] * n
+            for i in range(n):
+                if M[i] is not None and M[i] > 0 and T[i] is not None and T[i] > 0:
+                    R2[i] = math.log(M[i] / T[i])
+        for W in B_WINDOWS:
+            Mb = roll_mean(R, W)
+            Ml = roll_mean(LP, W)
+            Mc = roll_mean(R2, W) if R2 is not None else None
+            for kf in B_FACTORS:
+                up = -math.log(kf)
+                sb = [(R[i] is not None and Mb[i] is not None and R[i] >= Mb[i] + up) for i in range(n)]
+                sl = [(LP[i] is not None and Ml[i] is not None and LP[i] >= Ml[i] + up) for i in range(n)]
+                for H in HOLDS:
+                    rb = run_list_short(sb, P, H)
+                    add_list(res, ("SB", W, kf, H), rb)
+                    add_list(res, ("SL", W, kf, H), run_list_short(sl, P, H))
+                    if M is not None:
+                        add_list(res, ("SBm", W, kf, H), rb)
+                if Mc is not None:
+                    sc = [(R2[i] is not None and Mc[i] is not None and R2[i] >= Mc[i] + up) for i in range(n)]
+                    for H in HOLDS:
+                        add_list(res, ("SC", W, kf, H), run_list_short(sc, P, H))
+    print("")
+    print("SHORT TEST | coins used: %d | with market cap: %d | fee per side: %.2f%%" % (ncoins, ncm, FEE * 100))
+    print("Short return per trade = sell at next day price, buy back after the hold. Funding is NOT included.")
+    print("base% (short on ANY day): " + "  ".join(
+        "hold %d: %.2f" % (H, 100 * base[H][1] / base[H][0]) for H in HOLDS if base[H][0]))
+    print("SA = TVL fell by thr; SK = PRICE fell by thr (control). SB = price/TVL expensive; SL = price alone expensive (control).")
+    print("coins = coins with enough trades; prof = of them, coins with positive mean; worst = single worst trade (%).")
+    rows = []
+    for first, second, title in (("SA", "SK", "SHORT A: TVL falls (1) vs price falls (2)"),
+                                 ("SB", "SL", "SHORT B: price/TVL expensive (1) vs price expensive (2)")):
+        print("")
+        print("=== " + title + " ===")
+        print("%-22s %6s %5s %5s %7s %7s %7s %7s %8s" %
+              ("setting", "n_1", "coins", "prof", "avg_1", "avg_2", "1-2", "med_1", "worst_1"))
+        for k1 in sorted(k for k in res if k[0] == first):
+            k2 = (second,) + k1[1:]
+            s1 = short_stats(res[k1]["r"])
+            s2 = short_stats(res[k2]["r"]) if k2 in res else None
+            if s1 is None:
+                continue
+            if first == "SA":
+                name = "N=%d thr=%d%% hold=%d" % (k1[1], int(round(k1[2] * 100)), k1[3])
+            else:
+                name = "W=%d k=%.2f hold=%d" % (k1[1], k1[2], k1[3])
+            a2 = s2[1] if s2 else None
+            diff = (s1[1] - a2) if a2 is not None else None
+            print("%-22s %6d %5d %5d %s %s %s %s %8.1f" %
+                  (name, s1[0], res[k1]["coins"], res[k1]["prof"], fmt(s1[1]), fmt(a2), fmt(diff),
+                   fmt(s1[2]), s1[3]))
+            rows.append([first + " vs " + second, name, s1[0], res[k1]["coins"], res[k1]["prof"],
+                         "%.3f" % s1[1], ("%.3f" % a2) if a2 is not None else "",
+                         "%.3f" % s1[2], "%.1f" % s1[3]])
+    for sc_name, sc_title in (("SC", "SHORT C: real market cap/TVL expensive (only coins with market cap data)"),
+                              ("SBm", "SHORT B (price/TVL) on the SAME coins as C (like for like)")):
+        sc_keys = sorted(k for k in res if k[0] == sc_name)
+        if not sc_keys:
+            continue
+        bc = {}
+        for H in HOLDS:
+            bc[H] = 100 * base_c[H][1] / base_c[H][0] if base_c[H][0] else 0.0
+        print("")
+        print("=== " + sc_title + " ===")
+        print("%-22s %6s %5s %5s %7s %7s %7s %8s" % ("setting", "n", "coins", "prof", "avg", "base", "edge", "worst"))
+        lst = []
+        for k1 in sc_keys:
+            s1 = short_stats(res[k1]["r"])
+            if s1 is None:
+                continue
+            lst.append((s1[1] - bc[k1[3]], k1, s1))
+        lst.sort(key=lambda t: -t[0])
+        for edge, k1, s1 in lst[:TOP_SHOW]:
+            name = "W=%d k=%.2f hold=%d" % (k1[1], k1[2], k1[3])
+            print("%-22s %6d %5d %5d %s %s %s %8.1f" %
+                  (name, s1[0], res[k1]["coins"], res[k1]["prof"], fmt(s1[1]), fmt(bc[k1[3]]), fmt(edge), s1[3]))
+            rows.append([sc_name, name, s1[0], res[k1]["coins"], res[k1]["prof"],
+                         "%.3f" % s1[1], "%.3f" % bc[k1[3]], "%.3f" % s1[2], "%.1f" % s1[3]])
+    path = os.path.join(OUT_DIR, "tvl_short.csv")
+    with open(path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["pair", "setting", "n", "coins", "prof", "avg", "avg_control_or_base", "med", "worst"])
+        for r in rows:
+            wr.writerow(r)
+    print("")
+    print("Saved: " + path)
+
+
+def get_text(url):
+    last = None
+    for k in range(5):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read().decode("utf-8", "replace")
+        except Exception as e:
+            last = e
+            time.sleep(2 * (k + 1))
+    raise RuntimeError("request failed: " + url + " " + str(last))
+
+
+def download_raw(ids, groups, path):
+    # Raw v2 download: full TVL series, full DefiLlama price series, and why a coin is unusable.
+    done = load_cache(path)
+    f = open(path, "a")
+    failed = 0
+    total = len(ids)
+    t0 = time.time()
+    for k, gid in enumerate(ids):
+        if gid in done:
+            continue
+        if MAX_MINUTES and (time.time() - t0) > MAX_MINUTES * 60:
+            print("Time budget reached. Run again to continue.")
+            break
+        try:
+            tv = {}
+            for slug in groups[gid]["slugs"]:
+                for day, v in protocol_tvl_days(slug).items():
+                    tv[day] = tv.get(day, 0.0) + v
+                time.sleep(SLEEP)
+            rec = {"id": gid, "sym": groups[gid].get("sym"), "cmc": groups[gid].get("cmc")}
+            tvd = {}
+            for day, v in tv.items():
+                if v > 0:
+                    tvd[day] = v
+            if not tvd:
+                rec["reason"] = "no_tvl"
+            else:
+                a = min(tvd)
+                b = max(tvd)
+                T = [None] * (b - a + 1)
+                for day, v in tvd.items():
+                    T[day - a] = float(int(v))
+                rec["t0"] = a
+                rec["T"] = T
+                pr = coin_price_days(gid, a)
+                prd = {}
+                for day, v in pr.items():
+                    if v > 0:
+                        prd[day] = v
+                if not prd:
+                    rec["reason"] = "no_price"
+                else:
+                    p0 = min(prd)
+                    p1 = max(prd)
+                    P = [None] * (p1 - p0 + 1)
+                    for day, v in prd.items():
+                        P[day - p0] = float("%.8g" % v)
+                    rec["p0"] = p0
+                    rec["P"] = P
+                    rec["reason"] = ""
+        except RuntimeError:
+            failed += 1
+            print("[%d/%d] %s FAILED (will retry next run)" % (k + 1, total, gid))
+            continue
+        f.write(json.dumps(rec) + "\n")
+        f.flush()
+        done[gid] = rec
+        print("[%d/%d] %s %s" % (k + 1, total, gid, rec.get("reason") or "ok"))
+    f.close()
+    if failed:
+        print("Failed coins: %d. Run again to retry them." % failed)
+
+
+def cmc_days(cid, first_day, last_day):
+    # day index d+1 gets the close and market cap of the candle of day d (no look-ahead)
+    out = {}
+    start = first_day - 1
+    while start <= last_day:
+        end = min(start + CMC_CHUNK_DAYS, last_day)
+        url = ("https://api.coinmarketcap.com/data-api/v3/cryptocurrency/historical"
+               "?id=%s&convertId=2781&timeStart=%d&timeEnd=%d"
+               % (cid, start * 86400, (end + 1) * 86400 - 1))
+        d = get_json(url)
+        quotes = ((d or {}).get("data") or {}).get("quotes") or []
+        for q in quotes:
+            qq = q.get("quote") or {}
+            mc = qq.get("marketCap")
+            cl = qq.get("close")
+            to = q.get("timeOpen")
+            if to and (cl or mc):
+                out[parse_day(to) + 1] = (float(cl) if cl else None, float(mc) if mc else None)
+        start = end + 1
+        time.sleep(SLEEP)
+    return out
+
+
+def cmc_all(ids, groups, rawdone, path):
+    done = load_cache(path)
+    f = open(path, "a")
+    failed = 0
+    nocmc = 0
+    total = len(ids)
+    t0 = time.time()
+    for k, gid in enumerate(ids):
+        rec = rawdone.get(gid)
+        if not rec or "T" not in rec or gid in done:
+            continue
+        cid = groups[gid].get("cmc") or rec.get("cmc")
+        if not cid:
+            nocmc += 1
+            continue
+        if MAX_MINUTES and (time.time() - t0) > MAX_MINUTES * 60:
+            print("Time budget reached. Run again to continue.")
+            break
+        try:
+            n = len(rec["T"])
+            c0 = rec["t0"]
+            days = cmc_days(cid, c0, c0 + n - 1)
+        except RuntimeError:
+            failed += 1
+            print("[%d/%d] %s FAILED (will retry next run)" % (k + 1, total, gid))
+            continue
+        CP = [None] * n
+        CM = [None] * n
+        cnt = 0
+        for day, (cl, mc) in days.items():
+            i = day - c0
+            if 0 <= i < n:
+                if cl:
+                    CP[i] = float("%.8g" % cl)
+                if mc:
+                    CM[i] = float("%.8g" % mc)
+                cnt += 1
+        out = {"id": gid, "c0": c0, "CP": CP, "CM": CM} if cnt >= 30 else {"id": gid, "skip": 1}
+        f.write(json.dumps(out) + "\n")
+        f.flush()
+        print("[%d/%d] %s CoinMarketCap days: %d" % (k + 1, total, gid, cnt))
+    f.close()
+    print("Coins without a CoinMarketCap id: %d" % nocmc)
+    if failed:
+        print("Failed coins: %d. Run again to retry them." % failed)
+
+
+def assemble(raw, cmc):
+    # Builds records like the old cache: id, d0, P, T (+ src, sym) and a market cap dict.
+    recs = []
+    mcaps = {}
+    for gid, r in raw.items():
+        if "T" not in r:
+            continue
+        t0 = r["t0"]
+        T = r["T"]
+        n = len(T)
+        Pdl = [None] * n
+        if r.get("P"):
+            off = r["p0"] - t0
+            for j, v in enumerate(r["P"]):
+                i = j + off
+                if v is not None and 0 <= i < n:
+                    Pdl[i] = v
+        c = cmc.get(gid)
+        Pc = None
+        M = None
+        if c and not c.get("skip") and len(c["CP"]) == n:
+            Pc = c["CP"]
+            M = c["CM"]
+        ndl = sum(1 for v in Pdl if v is not None)
+        P = Pdl
+        src = "dl"
+        if Pc is not None:
+            nc = sum(1 for v in Pc if v is not None)
+            if ndl == 0 and nc > 0:
+                P = Pc
+                src = "cmc"
+            elif ndl > 0 and nc > 0:
+                lr = []
+                for i in range(n):
+                    if Pc[i] is not None and Pdl[i] is not None:
+                        lr.append(math.log(Pc[i] / Pdl[i]))
+                if len(lr) >= 30:
+                    lr.sort()
+                    if abs(lr[len(lr) // 2]) < math.log(1.25):
+                        P = [Pdl[i] if Pdl[i] is not None else Pc[i] for i in range(n)]
+                        src = "merged"
+                elif ndl < MIN_COMMON_DAYS and nc >= MIN_COMMON_DAYS:
+                    P = Pc
+                    src = "cmc"
+        recs.append({"id": gid, "d0": t0, "P": P, "T": T, "src": src, "sym": r.get("sym")})
+        if M is not None:
+            mcaps[gid] = {"id": gid, "M": M}
+    return recs, mcaps
+
+
+def load_data():
+    raw_path = os.path.join(OUT_DIR, "tvl_raw.jsonl")
+    cmc_path = os.path.join(OUT_DIR, "tvl_cmc.jsonl")
+    if os.path.exists(raw_path):
+        raw = load_cache(raw_path)
+        cmc = load_cache(cmc_path) if os.path.exists(cmc_path) else {}
+        recs, mcaps = assemble(raw, cmc)
+        print("Data: v2 raw file (%d coins with TVL, %d with CoinMarketCap data)" % (len(recs), len(mcaps)))
+        return recs, mcaps
+    cache_path = os.path.join(OUT_DIR, "tvl_cache.jsonl")
+    mcap_path = os.path.join(OUT_DIR, "tvl_mcap.jsonl")
+    if not os.path.exists(cache_path):
+        print("No data file found in " + OUT_DIR + " (tvl_raw.jsonl or tvl_cache.jsonl).")
+        return None, None
+    mcaps = load_cache(mcap_path) if os.path.exists(mcap_path) else {}
+    print("Data: older cache file tvl_cache.jsonl")
+    return list(load_cache(cache_path).values()), mcaps
+
+
+def year_of(day):
+    return datetime.date.fromordinal(day + 719163).year
+
+
+def coverage_mode():
+    raw_path = os.path.join(OUT_DIR, "tvl_raw.jsonl")
+    cmc_path = os.path.join(OUT_DIR, "tvl_cmc.jsonl")
+    if not os.path.exists(raw_path):
+        print("tvl_raw.jsonl not found. Run the (new) download mode first.")
+        return
+    raw = load_cache(raw_path)
+    cmc = load_cache(cmc_path) if os.path.exists(cmc_path) else {}
+    cnt = collections.Counter()
+    ty = collections.Counter()
+    py = collections.Counter()
+    ncid = 0
+    for r in raw.values():
+        if "T" not in r:
+            cnt["no TVL at all"] += 1
+        elif "P" not in r:
+            cnt["TVL but no price (DefiLlama)"] += 1
+        else:
+            cnt["TVL and price"] += 1
+        if "T" in r:
+            ty[year_of(r["t0"])] += 1
+        if "P" in r:
+            py[year_of(r["p0"])] += 1
+        if r.get("cmc"):
+            ncid += 1
+    print("")
+    print("COVERAGE | coins in the raw file: %d | with a CoinMarketCap id: %d | CoinMarketCap data downloaded: %d"
+          % (len(raw), ncid, sum(1 for c in cmc.values() if not c.get("skip"))))
+    for k, v in cnt.most_common():
+        print("  %-32s %5d" % (k, v))
+    print("First TVL day by year (coins):   " + "  ".join("%d:%d" % (y, c) for y, c in sorted(ty.items())))
+    print("First price day by year (coins): " + "  ".join("%d:%d" % (y, c) for y, c in sorted(py.items())))
+    recs, mcaps = assemble(raw, cmc)
+    used = 0
+    src = collections.Counter()
+    first = None
+    last = None
+    days_year = collections.Counter()
+    short = 0
+    for rec in recs:
+        P, removed = clean_price(rec["P"])
+        idx = [i for i, v in enumerate(P) if v is not None]
+        if len(idx) < MIN_COMMON_DAYS:
+            short += 1
+            continue
+        used += 1
+        src[rec["src"]] += 1
+        a = rec["d0"] + idx[0]
+        b = rec["d0"] + idx[-1]
+        first = a if first is None else min(first, a)
+        last = b if last is None else max(last, b)
+        for i in idx:
+            days_year[year_of(rec["d0"] + i)] += 1
+    print("")
+    print("After assembling (price source rule: DefiLlama, CoinMarketCap fills gaps if the two agree):")
+    print("  usable coins (>= %d days): %d | with TVL but too few price days: %d" % (MIN_COMMON_DAYS, used, short))
+    print("  price source: " + "  ".join("%s:%d" % (k, v) for k, v in src.most_common()))
+    if first is not None:
+        print("  first day: %s | last day: %s" % (datetime.date.fromordinal(first + 719163),
+                                                  datetime.date.fromordinal(last + 719163)))
+        tot = sum(days_year.values())
+        print("  coin-days share by year: " + "  ".join("%d:%.1f%%" % (y, 100.0 * c / tot) for y, c in sorted(days_year.items())))
+
+
+S3_BASE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+FUT_FILE_NAME = "futures_list.json"
+
+
+def s3_list(prefix, delim):
+    prefs = []
+    keys = []
+    marker = ""
+    while True:
+        url = S3_BASE + "?prefix=" + prefix
+        if delim:
+            url += "&delimiter=" + delim
+        if marker:
+            url += "&marker=" + marker
+        xml = get_text(url)
+        prefs += re.findall(r"<CommonPrefixes><Prefix>([^<]+)</Prefix></CommonPrefixes>", xml)
+        ks = re.findall(r"<Key>([^<]+)</Key>", xml)
+        keys += ks
+        if "<IsTruncated>true</IsTruncated>" not in xml:
+            break
+        nm = re.search(r"<NextMarker>([^<]+)</NextMarker>", xml)
+        if nm:
+            marker = nm.group(1)
+        elif ks:
+            marker = ks[-1]
+        elif prefs:
+            marker = prefs[-1]
+        else:
+            break
+    return prefs, keys
+
+
+def futures_build(path):
+    base = "data/futures/um/monthly/klines/"
+    prefs, keys = s3_list(base, "/")
+    syms = [p.rstrip("/").split("/")[-1] for p in prefs]
+    syms = [x for x in syms if re.match(r"^[A-Z0-9]+USDT$", x)]
+    print("USDT perpetual symbols found: %d" % len(syms))
+    out = {}
+    for k, sy in enumerate(syms):
+        p2, ks = s3_list(base + sy + "/1d/", "")
+        zips = sorted(x for x in ks if x.endswith(".zip"))
+        if not zips:
+            continue
+        mm = re.search(r"-(\d{4})-(\d{2})\.zip$", zips[0])
+        if not mm:
+            continue
+        day = datetime.date(int(mm.group(1)), int(mm.group(2)), 1).toordinal() - 719163
+        b = sy[:-4]
+        names = [b]
+        m2 = re.match(r"^(?:1000000|100000|10000|1000|1M)(.+)$", b)
+        if m2:
+            names.append(m2.group(1))
+        for nm in names:
+            if nm not in out or day < out[nm]:
+                out[nm] = day
+        time.sleep(0.05)
+    if not out:
+        print("Nothing found. The Binance public data address may have changed. Stopping.")
+        return
+    with open(path, "w") as f:
+        json.dump(out, f)
+    print("Saved %d coin names to %s" % (len(out), path))
+
+
+def load_futures():
+    path = os.path.join(OUT_DIR, FUT_FILE_NAME)
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def run_short_var(sig, P, H, min_i, stops):
+    n = len(P)
+    i = max(0, min_i)
+    raw = []
+    st = [[] for _ in stops]
+    lim = n - 1 - H
+    while i < lim:
+        if sig[i]:
+            pe = P[i + 1]
+            px = P[i + 1 + H]
+            if pe is not None and px is not None:
+                r0 = (1 - FEE) - (px / pe) * (1 + FEE)
+                raw.append(r0)
+                for k, s in enumerate(stops):
+                    r = r0
+                    for d in range(1, H + 1):
+                        pd = P[i + 1 + d]
+                        if pd is not None and pd / pe - 1 >= s:
+                            r = (1 - FEE) - (pd / pe) * (1 + FEE)
+                            break
+                    st[k].append(r)
+                i += 1 + H
+                continue
+        i += 1
+    return raw, st
+
+
+def short_collect(recs, sel):
+    res = {}
+    base = {}
+    base_st = {}
+    for H in HOLDS:
+        base[H] = [0, 0.0]
+        base_st[H] = [[0, 0.0] for _ in STOPS]
+    ncoins = 0
+
+    def store(key, v):
+        e = res.get(key)
+        if e is None:
+            e = {"raw": [], "st": [[] for _ in STOPS]}
+            res[key] = e
+        e["raw"].extend(v[0])
+        for k in range(len(STOPS)):
+            e["st"][k].extend(v[1][k])
+
+    for rec in recs:
+        if rec.get("skip"):
+            continue
+        min_i = sel(rec)
+        if min_i is None:
+            continue
+        P, removed = clean_price(rec["P"])
+        if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+            continue
+        T = rec["T"]
+        n = len(P)
+        ncoins += 1
+        for H in HOLDS:
+            for j in range(min_i, n - H):
+                a = P[j]
+                b = P[j + H]
+                if a is not None and b is not None:
+                    base[H][0] += 1
+                    base[H][1] += (1 - FEE) - (b / a) * (1 + FEE)
+                    for k, s_ in enumerate(STOPS):
+                        r = (1 - FEE) - (b / a) * (1 + FEE)
+                        for d in range(1, H + 1):
+                            pd = P[j + d]
+                            if pd is not None and pd / a - 1 >= s_:
+                                r = (1 - FEE) - (pd / a) * (1 + FEE)
+                                break
+                        base_st[H][k][0] += 1
+                        base_st[H][k][1] += r
+        for N in A_LOOKBACKS:
+            chg = [None] * n
+            for i in range(N, n):
+                if T[i] is not None and T[i - N] is not None:
+                    chg[i] = T[i] / T[i - N] - 1
+            for thr in A_THRESHOLDS:
+                sig = [(c is not None and c <= -thr) for c in chg]
+                for H in HOLDS:
+                    store(("SA", N, thr, H), run_short_var(sig, P, H, min_i, STOPS))
+        R = [None] * n
+        for i in range(n):
+            if P[i] is not None and T[i] is not None:
+                R[i] = math.log(P[i] / T[i])
+        for W in B_WINDOWS:
+            Mb = roll_mean(R, W)
+            for kf in B_FACTORS:
+                up = -math.log(kf)
+                sig = [(R[i] is not None and Mb[i] is not None and R[i] >= Mb[i] + up) for i in range(n)]
+                for H in HOLDS:
+                    store(("SB", W, kf, H), run_short_var(sig, P, H, min_i, STOPS))
+    return res, base, base_st, ncoins
+
+
+def short_extra(recs, fut):
+    csv_rows = []
+    groups_to_run = [("ALL COINS", lambda rec: 0)]
+    if fut:
+        def sel_fut(rec):
+            sym = rec.get("sym")
+            if not sym:
+                return None
+            day = fut.get(sym.upper())
+            if day is None:
+                return None
+            return max(0, day - rec["d0"])
+        groups_to_run.append(("ONLY COINS WITH BINANCE USDT FUTURES (entries only after the futures listing month)", sel_fut))
+        matched = [r for r in recs if r.get("sym") and fut.get(r["sym"].upper()) is not None]
+        print("")
+        print("Futures match: %d of %d coins matched by symbol. Examples: %s" %
+              (len(matched), len(recs), ", ".join(sorted(set(r["sym"] for r in matched))[:25])))
+        print("(symbols can collide: different tokens with the same ticker. Check the examples.)")
+    else:
+        print("")
+        print("No futures_list.json found: run the futures mode (GitHub) and put the file in the data folder.")
+    for title, sel in groups_to_run:
+        res, base, base_st, ncoins = short_collect(recs, sel)
+        print("")
+        print("SHORT ROBUSTNESS | " + title + " | coins: %d" % ncoins)
+        if ncoins == 0:
+            print("  no coins in this group (older data files have no symbols; use the new raw download).")
+            continue
+        bs = {}
+        for H in HOLDS:
+            bs[H] = 100.0 * base[H][1] / base[H][0] if base[H][0] else 0.0
+        print("base short return: " + "  ".join("hold %d: %.2f" % (H, bs[H]) for H in HOLDS))
+        for k, s_ in enumerate(STOPS):
+            print("base with stop%d: " % int(round(s_ * 100)) + "  ".join(
+                "hold %d: %.2f" % (H, 100.0 * base_st[H][k][1] / base_st[H][k][0] if base_st[H][k][0] else 0.0) for H in HOLDS))
+        print("avg = plain mean; cap = every loss limited to -100% (1x margin liquidation); n<-100 = trades that lost more;")
+        print("stop = exit when the daily close is that much above entry (stops are checked on daily closes only).")
+        hdr = "%-20s %6s %7s %7s %7s %7s %6s" % ("setting", "n", "avg", "base", "edge", "cap", "n<-100")
+        for s_ in STOPS:
+            hdr += " %7s %7s" % ("stop%d" % int(round(s_ * 100)), "edge%d" % int(round(s_ * 100)))
+        print(hdr)
+        rows = []
+        for key, e in res.items():
+            n = len(e["raw"])
+            if n == 0:
+                continue
+            avg = 100.0 * sum(e["raw"]) / n
+            cap = 100.0 * sum(max(x, -1.0) for x in e["raw"]) / n
+            below = sum(1 for x in e["raw"] if x < -1.0)
+            sts = [100.0 * sum(x) / len(x) if x else 0.0 for x in e["st"]]
+            rows.append((avg - bs[key[3]], key, n, avg, bs[key[3]], cap, below, sts))
+        rows.sort(key=lambda t: -t[0])
+        for edge, key, n, avg, b, cap, below, sts in rows[:30]:
+            if key[0] == "SA":
+                name = "SA N=%d thr=%d%% h=%d" % (key[1], int(round(key[2] * 100)), key[3])
+            else:
+                name = "SB W=%d k=%.2f h=%d" % (key[1], key[2], key[3])
+            line = "%-20s %6d %7.2f %7.2f %7.2f %7.2f %6d" % (name, n, avg, b, edge, cap, below)
+            for k, v in enumerate(sts):
+                bst = 100.0 * base_st[key[3]][k][1] / base_st[key[3]][k][0] if base_st[key[3]][k][0] else 0.0
+                line += " %7.2f %7.2f" % (v, v - bst)
+            print(line)
+        for edge, key, n, avg, b, cap, below, sts in rows:
+            csv_rows.append([title[:12], key[0], key[1], key[2], key[3], n, "%.3f" % avg, "%.3f" % b,
+                             "%.3f" % edge, "%.3f" % cap, below] + ["%.3f" % v for v in sts])
+    path = os.path.join(OUT_DIR, "tvl_short_robust.csv")
+    with open(path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["group", "signal", "p1", "p2", "hold", "n", "avg", "base", "edge", "avg_cap", "n_below_100"]
+                    + ["stop%d" % int(round(s_ * 100)) for s_ in STOPS])
+        for r in csv_rows:
+            wr.writerow(r)
+    print("")
+    print("Saved: " + path)
+
+
 def main():
     cache_path = os.path.join(OUT_DIR, "tvl_cache.jsonl")
     mcap_path = os.path.join(OUT_DIR, "tvl_mcap.jsonl")
+    raw_path = os.path.join(OUT_DIR, "tvl_raw.jsonl")
+    cmc_path = os.path.join(OUT_DIR, "tvl_cmc.jsonl")
     mode = sys.argv[1] if len(sys.argv) > 1 else "backtest"
     if mode == "cmctest":
         cmc_test(sys.argv[2] if len(sys.argv) > 2 else "20250513")
         return
-    if mode == "control":
-        if not os.path.exists(cache_path):
-            print("Data file not found: " + cache_path)
-            return
-        control_mode(list(load_cache(cache_path).values()))
+    if mode == "futures":
+        futures_build(os.path.join(OUT_DIR, FUT_FILE_NAME))
+        return
+    if mode == "coverage":
+        coverage_mode()
         return
     if mode == "download":
+        ids, groups = load_groups()
+        print("Coins to process: %d" % len(ids))
+        download_raw(ids, groups, raw_path)
+        print("Download step finished. File: " + raw_path)
+        return
+    if mode == "cmc":
+        if not os.path.exists(raw_path):
+            print("Run the download mode first: " + raw_path + " not found.")
+            return
+        ids, groups = load_groups()
+        have = sum(1 for g in ids if groups[g].get("cmc"))
+        print("Coins with a CoinMarketCap id: %d of %d" % (have, len(ids)))
+        if have == 0:
+            print("The DefiLlama list gave no cmcId field, so coins cannot be matched. Stopping.")
+            return
+        cmc_all(ids, groups, load_cache(raw_path), cmc_path)
+        print("CoinMarketCap step finished. File: " + cmc_path)
+        return
+    if mode == "download-legacy":
         ids, groups = load_groups()
         print("Coins to process: %d" % len(ids))
         download_all(ids, groups, cache_path)
@@ -728,7 +1501,7 @@ def main():
         return
     if mode == "mcap":
         if not os.path.exists(cache_path):
-            print("Run the download mode first: " + cache_path + " not found.")
+            print("Run the download-legacy mode first: " + cache_path + " not found.")
             return
         ids, groups = load_groups()
         have = sum(1 for g in ids if groups[g].get("cmc"))
@@ -739,13 +1512,17 @@ def main():
         mcap_all(ids, groups, load_cache(cache_path), mcap_path)
         print("Market cap step finished. File: " + mcap_path)
         return
-    if not os.path.exists(cache_path):
-        print("Data file not found: " + cache_path)
-        print("Download it first (GitHub) and put it in that folder.")
+    recs, mcaps = load_data()
+    if recs is None:
         return
-    done = load_cache(cache_path)
-    mcaps = load_cache(mcap_path) if os.path.exists(mcap_path) else {}
-    res, base_all, base_c, info = backtest(list(done.values()), mcaps)
+    if mode == "control":
+        control_mode(recs)
+        return
+    if mode == "short":
+        short_mode(recs, mcaps)
+        short_extra(recs, load_futures())
+        return
+    res, base_all, base_c, info = backtest(recs, mcaps)
     report(res, base_all, base_c, info)
 
 
