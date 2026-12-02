@@ -13,7 +13,11 @@
 #   futures             -> builds futures_list.json from Binance public data (first month of USDT
 #                          perpetual futures per coin) for the futures-only short test
 #   coverage            -> report: why coins are unusable, first TVL / price dates, rescued coins
+#   probe               -> asks DefiLlama about a sample of the coins that have NO TVL and prints why
+#   futures-check       -> lists which coins matched Binance futures by ticker and which tickers are ambiguous
 #   (no argument)       -> backtest from the files, no internet
+#   stability           -> time split (before/after 2024), same-day excess and size groups for every signal
+#                          (also printed at the end of the default report)
 #   control             -> SEPARATE control test: TVL signals vs price-only twins
 #   short               -> SEPARATE short-side test + robustness (loss cap, stop-loss) + futures-only
 #   download-legacy / mcap / cmctest -> older modes (tvl_cache.jsonl, tvl_mcap.jsonl), kept as they were
@@ -48,6 +52,7 @@ TOP_SHOW = 15
 MAX_DAILY_JUMP = 20.0     # a day-to-day price change bigger than this factor (up or down) is a data error; 0 = off
 CMC_CHUNK_DAYS = 365     # days per request for CoinMarketCap daily history
 STOPS = [0.2, 0.5]        # short stop-loss tests (price rises this much above entry, checked on daily closes)
+FUT_MIN_PEAK_TVL = 1000000  # futures-only test: a coin must have peak TVL of at least this (0 = off); ticker matching alone proved unreliable
 SPIKE_FACTOR = 0         # 0 = off. 3 = also remove one-day price spikes 3x away from BOTH neighbours (test showed it matters)
 MAX_MINUTES = float(os.environ.get("TVL_MAX_MINUTES", "0"))  # 0 = no limit (used by GitHub)
 # ----------------------------------------
@@ -1287,6 +1292,316 @@ def load_futures():
         return json.load(f)
 
 
+def probe_mode():
+    raw_path = os.path.join(OUT_DIR, "tvl_raw.jsonl")
+    if not os.path.exists(raw_path):
+        print("tvl_raw.jsonl not found.")
+        return
+    raw = load_cache(raw_path)
+    ids, groups = load_groups()
+    bad = [g for g in ids if g in raw and "T" not in raw[g]]
+    n_probe = 60
+    print("coins with no usable TVL in the raw file: %d | probing a sample of %d" % (len(bad), min(n_probe, len(bad))))
+    step = max(1, len(bad) // n_probe)
+    sample = bad[::step][:n_probe]
+    pat = collections.Counter()
+    nocat = collections.Counter()
+    for gid in sample:
+        slug = groups[gid]["slugs"][0]
+        try:
+            d = get_json("https://api.llama.fi/protocol/" + slug)
+        except RuntimeError:
+            pat["request failed"] += 1
+            print("%-30s request failed" % slug)
+            continue
+        if not d:
+            pat["endpoint returned nothing"] += 1
+            print("%-30s endpoint returned nothing" % slug)
+            continue
+        arr = d.get("tvl") or []
+        top = len(arr)
+        parts = []
+        normal = 0
+        excl_pos = False
+        for k, v in (d.get("chainTvls") or {}).items():
+            series = (v or {}).get("tvl") or []
+            if series:
+                parts.append("%s:%d" % (k, len(series)))
+                if "-" not in k and k not in SKIP_KEYS:
+                    normal += 1
+                elif any(float(r.get("totalLiquidityUSD") or 0) > 0 for r in series):
+                    excl_pos = True
+        if top:
+            if any(float(r.get("totalLiquidityUSD") or 0) > 0 for r in arr):
+                p = "top-level TVL has positive values (unexpected)"
+            elif excl_pos:
+                p = "main TVL is zero, but staking/pool2/borrowed series have positive values"
+            else:
+                p = "every series is zero (no value ever recorded)"
+        elif not parts:
+            p = "no TVL series anywhere in the answer"
+            nocat[str(d.get("category"))] += 1
+        elif normal == 0:
+            p = "TVL only under excluded keys (staking/borrowed/pool2/...)"
+        else:
+            p = "chain series exist but were not used (unexpected)"
+        pat[p] += 1
+        print("%-30s %-14s top=%-4d %s" % (slug, str(d.get("category"))[:14], top, ",".join(parts)[:70]))
+        time.sleep(SLEEP)
+    print("")
+    for k, v in pat.most_common():
+        print("  %3d  %s" % (v, k))
+    if nocat:
+        print("categories of the no-series group: " + ", ".join("%s:%d" % (k, v) for k, v in nocat.most_common()))
+
+
+def futures_check():
+    raw_path = os.path.join(OUT_DIR, "tvl_raw.jsonl")
+    fut = load_futures()
+    if fut is None or not os.path.exists(raw_path):
+        print("Needs tvl_raw.jsonl and futures_list.json.")
+        return
+    raw = load_cache(raw_path)
+    by_sym = collections.defaultdict(list)
+    for gid, r in raw.items():
+        sym = (r.get("sym") or "").upper()
+        if sym and sym in fut and "T" in r:
+            peak = max(v for v in r["T"] if v is not None)
+            by_sym[sym].append((gid, peak))
+    uniq = [x for x, l in by_sym.items() if len(l) == 1]
+    amb = [x for x, l in by_sym.items() if len(l) > 1]
+    print("Futures tickers matched to at least one coin: %d" % len(by_sym))
+    print("  matched to exactly one coin: %d" % len(uniq))
+    print("  matched to several coins (ambiguous): %d" % len(amb))
+    path = os.path.join(OUT_DIR, "futures_match.csv")
+    with open(path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["ticker", "gecko_id", "peak_tvl", "futures_first_month", "ambiguous"])
+        for sym, lst in sorted(by_sym.items()):
+            for gid, peak in sorted(lst, key=lambda t: -t[1]):
+                wr.writerow([sym, gid, int(peak), datetime.date.fromordinal(fut[sym] + 719163).isoformat(),
+                             "yes" if len(lst) > 1 else "no"])
+    print("Saved: " + path)
+    print("")
+    print("Ambiguous tickers (largest peak TVL first is the likely real one):")
+    for sym in sorted(amb)[:40]:
+        lst = sorted(by_sym[sym], key=lambda t: -t[1])
+        print("  %-10s %s" % (sym, "  ".join("%s(%.0f)" % (g, p) for g, p in lst[:4])))
+
+
+STAB_SPLIT = datetime.date(2024, 1, 1).toordinal() - 719163
+
+
+def run_stab(sig, P, H, d0, short, mm, acc, g):
+    n = len(P)
+    i = 0
+    lim = n - 1 - H
+    while i < lim:
+        if sig[i]:
+            pe = P[i + 1]
+            px = P[i + 1 + H]
+            if pe is not None and px is not None:
+                if short:
+                    r = (1 - FEE) - (px / pe) * (1 + FEE)
+                else:
+                    r = px * (1 - FEE) / (pe * (1 + FEE)) - 1
+                day = d0 + i + 1
+                x = r - mm.get(day, 0.0)
+                acc[0] += 1
+                acc[1] += r
+                acc[2] += x
+                if day < STAB_SPLIT:
+                    acc[3] += 1
+                    acc[4] += r
+                    acc[5] += x
+                else:
+                    acc[6] += 1
+                    acc[7] += r
+                    acc[8] += x
+                acc[9 + g] += 1
+                acc[12 + g] += r
+                i += 1 + H
+                continue
+        i += 1
+
+
+def stability_report(recs, mcaps):
+    coins = []
+    for rec in recs:
+        if rec.get("skip"):
+            continue
+        P, removed = clean_price(rec["P"])
+        if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+            continue
+        tv = [v for v in rec["T"] if v is not None]
+        if not tv:
+            continue
+        mrec = mcaps.get(rec["id"])
+        M = None
+        if mrec and not mrec.get("skip") and len(mrec["M"]) == len(P):
+            M = mrec["M"]
+        coins.append([rec["id"], rec["d0"], P, rec["T"], M, _median(tv), 0])
+    if not coins:
+        print("No coins for the stability report.")
+        return
+    meds = sorted(c[5] for c in coins)
+    t1 = meds[len(meds) // 3]
+    t2 = meds[2 * len(meds) // 3]
+    for c in coins:
+        c[6] = 0 if c[5] <= t1 else (1 if c[5] <= t2 else 2)
+    sums_l = {}
+    sums_s = {}
+    gb = {}
+    for H in HOLDS:
+        sums_l[H] = {}
+        sums_s[H] = {}
+        for nm in ("all", "m"):
+            gb[(nm, H, "l")] = [[0, 0.0] for _ in range(3)]
+            gb[(nm, H, "s")] = [[0, 0.0] for _ in range(3)]
+    for cid, d0, P, T, M, med, g in coins:
+        n = len(P)
+        for H in HOLDS:
+            for j in range(n - H):
+                a = P[j]
+                b = P[j + H]
+                if a is not None and b is not None:
+                    rl = b * (1 - FEE) / (a * (1 + FEE)) - 1
+                    rs = (1 - FEE) - (b / a) * (1 + FEE)
+                    day = d0 + j
+                    e = sums_l[H].get(day)
+                    if e is None:
+                        sums_l[H][day] = [rl, 1]
+                        sums_s[H][day] = [rs, 1]
+                    else:
+                        e[0] += rl
+                        e[1] += 1
+                        f2 = sums_s[H][day]
+                        f2[0] += rs
+                        f2[1] += 1
+                    gb[("all", H, "l")][g][0] += 1
+                    gb[("all", H, "l")][g][1] += rl
+                    gb[("all", H, "s")][g][0] += 1
+                    gb[("all", H, "s")][g][1] += rs
+                    if M is not None:
+                        gb[("m", H, "l")][g][0] += 1
+                        gb[("m", H, "l")][g][1] += rl
+                        gb[("m", H, "s")][g][0] += 1
+                        gb[("m", H, "s")][g][1] += rs
+    mean_l = {}
+    mean_s = {}
+    for H in HOLDS:
+        mean_l[H] = dict((d, v[0] / v[1]) for d, v in sums_l[H].items())
+        mean_s[H] = dict((d, v[0] / v[1]) for d, v in sums_s[H].items())
+    agg = {}
+
+    def acc_for(key):
+        a = agg.get(key)
+        if a is None:
+            a = [0] * 15
+            a = [0, 0.0, 0.0, 0, 0.0, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0.0]
+            agg[key] = a
+        return a
+
+    for cid, d0, P, T, M, med, g in coins:
+        n = len(P)
+        for N in A_LOOKBACKS:
+            chg = [None] * n
+            for i in range(N, n):
+                if T[i] is not None and T[i - N] is not None:
+                    chg[i] = T[i] / T[i - N] - 1
+            for thr in A_THRESHOLDS:
+                up = [(c is not None and c >= thr) for c in chg]
+                dn = [(c is not None and c <= -thr) for c in chg]
+                for H in HOLDS:
+                    run_stab(up, P, H, d0, False, mean_l[H], acc_for(("A", N, thr, H)), g)
+                    run_stab(dn, P, H, d0, True, mean_s[H], acc_for(("SA", N, thr, H)), g)
+        R = [None] * n
+        for i in range(n):
+            if P[i] is not None and T[i] is not None:
+                R[i] = math.log(P[i] / T[i])
+        R2 = None
+        if M is not None:
+            R2 = [None] * n
+            for i in range(n):
+                if M[i] is not None and M[i] > 0 and T[i] is not None and T[i] > 0:
+                    R2[i] = math.log(M[i] / T[i])
+        for W in B_WINDOWS:
+            Mb = roll_mean(R, W)
+            Mc = roll_mean(R2, W) if R2 is not None else None
+            for kf in B_FACTORS:
+                lk = math.log(kf)
+                cheap = [(R[i] is not None and Mb[i] is not None and R[i] <= Mb[i] + lk) for i in range(n)]
+                dear = [(R[i] is not None and Mb[i] is not None and R[i] >= Mb[i] - lk) for i in range(n)]
+                if Mc is not None:
+                    cc = [(R2[i] is not None and Mc[i] is not None and R2[i] <= Mc[i] + lk) for i in range(n)]
+                for H in HOLDS:
+                    run_stab(cheap, P, H, d0, False, mean_l[H], acc_for(("B", W, kf, H)), g)
+                    run_stab(dear, P, H, d0, True, mean_s[H], acc_for(("SB", W, kf, H)), g)
+                    if Mc is not None:
+                        run_stab(cheap, P, H, d0, False, mean_l[H], acc_for(("Bm", W, kf, H)), g)
+                        run_stab(cc, P, H, d0, False, mean_l[H], acc_for(("C", W, kf, H)), g)
+    print("")
+    print("STABILITY | coins: %d | split date: 2024-01-01 | size cut points (median TVL, USD): %.0f and %.0f"
+          % (len(coins), t1, t2))
+    print("exc = trade return minus the average return of ALL coins entered the same day (removes market timing).")
+    print("pre / post = entries before / from 2024-01-01. s / m / l = small / mid / large TVL third: avg minus that group's own base.")
+    names = (("A", "LONG A: TVL rises"), ("B", "LONG B: price/TVL cheap"),
+             ("C", "LONG C: real market cap/TVL cheap"), ("Bm", "LONG B on the same coins as C"),
+             ("SA", "SHORT A: TVL falls"), ("SB", "SHORT B: price/TVL expensive"))
+    csv_rows = []
+    for sg, title in names:
+        keys = [k for k in agg if k[0] == sg and agg[k][0] > 0]
+        if not keys:
+            continue
+        short = sg in ("SA", "SB")
+        rowsx = []
+        for k in keys:
+            a = agg[k]
+            n_ = a[0]
+            avg = 100.0 * a[1] / n_
+            exc = 100.0 * a[2] / n_
+            e_pre = 100.0 * a[5] / a[3] if a[3] else None
+            e_post = 100.0 * a[8] / a[6] if a[6] else None
+            nm = "m" if sg in ("C", "Bm") else "all"
+            bgrp = gb[(nm, k[3], "s" if short else "l")]
+            edges = []
+            for gi in range(3):
+                if a[9 + gi] >= 30 and bgrp[gi][0]:
+                    edges.append(100.0 * a[12 + gi] / a[9 + gi] - 100.0 * bgrp[gi][1] / bgrp[gi][0])
+                else:
+                    edges.append(None)
+            rowsx.append((exc, k, n_, avg, a[3], e_pre, a[6], e_post, a[9:12], edges))
+        rowsx.sort(key=lambda t: -t[0])
+
+        def nm_of(k):
+            if sg in ("A", "SA"):
+                return "N=%d thr=%d%% h=%d" % (k[1], int(round(k[2] * 100)), k[3])
+            return "W=%d k=%.2f h=%d" % (k[1], k[2], k[3])
+        print("")
+        print("=== " + title + " : time split (top %d by exc) ===" % TOP_SHOW)
+        print("%-20s %6s %6s %6s | %6s %6s | %6s %6s" % ("setting", "n", "avg", "exc", "n_pre", "exc_pre", "n_post", "exc_post"))
+        for exc, k, n_, avg, npre, epre, npost, epost, ng, edges in rowsx[:TOP_SHOW]:
+            print("%-20s %6d %6.2f %6.2f | %6d %s | %6d %s" % (nm_of(k), n_, avg, exc, npre, fmt(epre), npost, fmt(epost)))
+        print("--- size groups (same rows) ---")
+        print("%-20s %6s %6s %6s | %7s %7s %7s" % ("setting", "n_s", "n_m", "n_l", "edge_s", "edge_m", "edge_l"))
+        for exc, k, n_, avg, npre, epre, npost, epost, ng, edges in rowsx[:TOP_SHOW]:
+            print("%-20s %6d %6d %6d | %s %s %s" % (nm_of(k), ng[0], ng[1], ng[2], fmt(edges[0]), fmt(edges[1]), fmt(edges[2])))
+        for exc, k, n_, avg, npre, epre, npost, epost, ng, edges in rowsx:
+            csv_rows.append([sg, nm_of(k), n_, "%.3f" % avg, "%.3f" % exc, npre,
+                             ("%.3f" % epre) if epre is not None else "", npost,
+                             ("%.3f" % epost) if epost is not None else "", ng[0], ng[1], ng[2]] +
+                            [("%.3f" % e) if e is not None else "" for e in edges])
+    path = os.path.join(OUT_DIR, "tvl_stability.csv")
+    with open(path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["signal", "setting", "n", "avg", "exc", "n_pre", "exc_pre", "n_post", "exc_post",
+                     "n_small", "n_mid", "n_large", "edge_small", "edge_mid", "edge_large"])
+        for r in csv_rows:
+            wr.writerow(r)
+    print("")
+    print("Saved: " + path)
+
+
 def run_short_var(sig, P, H, min_i, stops):
     n = len(P)
     i = max(0, min_i)
@@ -1387,20 +1702,32 @@ def short_extra(recs, fut):
     csv_rows = []
     groups_to_run = [("ALL COINS", lambda rec: 0)]
     if fut:
+        sym_count = collections.Counter((r.get("sym") or "").upper() for r in recs)
+
+        def peak_of(rec):
+            vals = [v for v in rec["T"] if v is not None]
+            return max(vals) if vals else 0.0
+
         def sel_fut(rec):
             sym = rec.get("sym")
             if not sym:
                 return None
-            day = fut.get(sym.upper())
+            sym = sym.upper()
+            day = fut.get(sym)
             if day is None:
                 return None
+            if sym_count[sym] > 1:
+                return None
+            if FUT_MIN_PEAK_TVL and peak_of(rec) < FUT_MIN_PEAK_TVL:
+                return None
             return max(0, day - rec["d0"])
-        groups_to_run.append(("ONLY COINS WITH BINANCE USDT FUTURES (entries only after the futures listing month)", sel_fut))
+        groups_to_run.append(("ONLY COINS WITH BINANCE USDT FUTURES (unique ticker, peak TVL >= %d, entries only after the futures listing month)" % FUT_MIN_PEAK_TVL, sel_fut))
         matched = [r for r in recs if r.get("sym") and fut.get(r["sym"].upper()) is not None]
+        kept = [r for r in matched if sel_fut(r) is not None]
         print("")
-        print("Futures match: %d of %d coins matched by symbol. Examples: %s" %
-              (len(matched), len(recs), ", ".join(sorted(set(r["sym"] for r in matched))[:25])))
-        print("(symbols can collide: different tokens with the same ticker. Check the examples.)")
+        print("Futures match: %d coins matched by ticker, %d kept after removing ambiguous tickers and tiny-TVL coins." %
+              (len(matched), len(kept)))
+        print("Kept examples: %s" % ", ".join(sorted(set(r["sym"] for r in kept))[:30]))
     else:
         print("")
         print("No futures_list.json found: run the futures mode (GitHub) and put the file in the data folder.")
@@ -1474,6 +1801,12 @@ def main():
     if mode == "coverage":
         coverage_mode()
         return
+    if mode == "probe":
+        probe_mode()
+        return
+    if mode == "futures-check":
+        futures_check()
+        return
     if mode == "download":
         ids, groups = load_groups()
         print("Coins to process: %d" % len(ids))
@@ -1515,6 +1848,9 @@ def main():
     recs, mcaps = load_data()
     if recs is None:
         return
+    if mode == "stability":
+        stability_report(recs, mcaps)
+        return
     if mode == "control":
         control_mode(recs)
         return
@@ -1524,6 +1860,7 @@ def main():
         return
     res, base_all, base_c, info = backtest(recs, mcaps)
     report(res, base_all, base_c, info)
+    stability_report(recs, mcaps)
 
 
 if __name__ == "__main__":
