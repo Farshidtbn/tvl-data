@@ -16,6 +16,9 @@
 #   probe               -> asks DefiLlama about a sample of the coins that have NO TVL and prints why
 #   futures-check       -> lists which coins matched Binance futures by ticker and which tickers are ambiguous
 #   (no argument)       -> backtest from the files, no internet
+#   funding             -> real Binance funding rates (public data) for the futures-eligible coins -> funding.json
+#   portfolio           -> SHORT A portfolio simulation on futures coins: limited open positions, funding, fees,
+#                          slippage, stop-loss, liquidation at +100%, equity curve and drawdown
 #   stability           -> time split (before/after 2024), same-day excess and size groups for every signal
 #                          (also printed at the end of the default report)
 #   control             -> SEPARATE control test: TVL signals vs price-only twins
@@ -27,6 +30,7 @@
 import collections
 import csv
 import datetime
+import io
 import json
 import math
 import os
@@ -35,6 +39,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 # ---------------- CONFIG ----------------
 OUT_DIR = "/storage/emulated/0/Download"
@@ -51,6 +56,11 @@ B_FACTORS = [0.50, 0.70, 0.85]
 TOP_SHOW = 15
 MAX_DAILY_JUMP = 20.0     # a day-to-day price change bigger than this factor (up or down) is a data error; 0 = off
 CMC_CHUNK_DAYS = 365     # days per request for CoinMarketCap daily history
+PORT_SETS = [(30, 0.30, 30), (30, 0.20, 30), (30, 0.10, 30), (14, 0.20, 30)]  # (TVL lookback days, TVL fall, hold days)
+PORT_MAXP = [5, 10, 20]          # maximum open positions at the same time
+PORT_STOPS = [None, 0.2, 0.5]    # stop-loss on daily closes (None = no stop; liquidation at +100% always applies)
+PORT_SLIP = [0.001, 0.003]       # extra cost per side for slippage
+PORT_ASSUMED_FUNDING = -0.0003   # per day, used ONLY if funding.json is missing; negative = the short pays
 STOPS = [0.2, 0.5]        # short stop-loss tests (price rises this much above entry, checked on daily closes)
 FUT_MIN_PEAK_TVL = 1000000  # futures-only test: a coin must have peak TVL of at least this (0 = off); ticker matching alone proved unreliable
 SPIKE_FACTOR = 0         # 0 = off. 3 = also remove one-day price spikes 3x away from BOTH neighbours (test showed it matters)
@@ -1602,6 +1612,295 @@ def stability_report(recs, mcaps):
     print("Saved: " + path)
 
 
+def get_bytes(url):
+    last = None
+    for k in range(5):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            last = e
+            time.sleep(2 * (k + 1))
+        except Exception as e:
+            last = e
+            time.sleep(2 * (k + 1))
+    raise RuntimeError("request failed: " + url + " " + str(last))
+
+
+def eligible_bases(raw, fut):
+    sym_count = collections.Counter((r.get("sym") or "").upper() for r in raw.values() if "T" in r)
+    bases = set()
+    for gid, r in raw.items():
+        sym = (r.get("sym") or "").upper()
+        if not sym or "T" not in r or sym not in fut or sym_count[sym] > 1:
+            continue
+        vals = [v for v in r["T"] if v is not None]
+        if not vals:
+            continue
+        if FUT_MIN_PEAK_TVL and max(vals) < FUT_MIN_PEAK_TVL:
+            continue
+        bases.add(sym)
+    return bases
+
+
+def funding_build(path):
+    raw_path = os.path.join(OUT_DIR, "tvl_raw.jsonl")
+    fut = load_futures()
+    if fut is None or not os.path.exists(raw_path):
+        print("Needs tvl_raw.jsonl and futures_list.json.")
+        return
+    bases = eligible_bases(load_cache(raw_path), fut)
+    print("Eligible futures coins (unique ticker, peak TVL ok): %d" % len(bases))
+    base_dir = "data/futures/um/monthly/fundingRate/"
+    prefs, keys0 = s3_list(base_dir, "/")
+    syms = [p.rstrip("/").split("/")[-1] for p in prefs]
+    syms = [x for x in syms if re.match(r"^[A-Z0-9]+USDT$", x)]
+    print("Symbols with funding files: %d" % len(syms))
+    out = {}
+    done = 0
+    for sy in syms:
+        b = sy[:-4]
+        names = [b]
+        m2 = re.match(r"^(?:1000000|100000|10000|1000|1M)(.+)$", b)
+        if m2:
+            names.append(m2.group(1))
+        hit = [nm for nm in names if nm in bases]
+        if not hit:
+            continue
+        p2, keys = s3_list(base_dir + sy + "/", "")
+        days = {}
+        for k in sorted(x for x in keys if x.endswith(".zip")):
+            data = get_bytes(S3_BASE + "/" + k)
+            if not data:
+                continue
+            try:
+                zf = zipfile.ZipFile(io.BytesIO(data))
+                for nm_ in zf.namelist():
+                    txt = zf.read(nm_).decode("utf-8", "replace")
+                    for line in txt.splitlines():
+                        parts = line.strip().split(",")
+                        if len(parts) < 3 or not parts[0].isdigit():
+                            continue
+                        day = int(parts[0]) // 86400000
+                        days[str(day)] = days.get(str(day), 0.0) + float(parts[-1])
+            except Exception:
+                continue
+            time.sleep(0.03)
+        for nm in hit:
+            out[nm] = days
+        done += 1
+        print("[%d] %s: %d days of funding" % (done, sy, len(days)))
+    if not out:
+        print("No funding data found. The Binance public data path may differ. Stopping.")
+        return
+    with open(path, "w") as f:
+        json.dump(out, f)
+    print("Saved funding for %d coin names to %s" % (len(out), path))
+
+
+def load_funding():
+    path = os.path.join(OUT_DIR, "funding.json")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        raw = json.load(f)
+    return dict((b, dict((int(d), v) for d, v in dd.items())) for b, dd in raw.items())
+
+
+def simulate_portfolio(coins, entries, H, maxp, stop, slip, fmode, funding):
+    # coins: list of dicts (d0, P, base). entries: entry day -> list of (tvl change, coin index).
+    E0 = 100.0
+    d_start = min(entries)
+    d_end = max(c["d0"] + len(c["P"]) - 1 for c in coins)
+    realized = 0.0
+    open_pos = []
+    curve = []
+    trades = 0
+    wins = 0
+    util = 0.0
+    for day in range(d_start, d_end + 1):
+        still = []
+        unreal = 0.0
+        for pos in open_pos:
+            ci, pe, N, eday, lastp = pos
+            c = coins[ci]
+            idx = day - c["d0"]
+            p = c["P"][idx] if 0 <= idx < len(c["P"]) else None
+            if p is None:
+                p = lastp
+            pos[4] = p
+            if day > eday:
+                if fmode == "actual":
+                    realized += N * funding.get(c["base"], {}).get(day, 0.0)
+                elif fmode == "assumed":
+                    realized += N * PORT_ASSUMED_FUNDING
+            ratio = p / pe
+            close = False
+            if ratio - 1.0 >= 1.0:
+                ratio = 2.0
+                close = True
+            elif stop is not None and ratio - 1.0 >= stop:
+                close = True
+            elif day - eday >= H:
+                close = True
+            if close:
+                pnl = N * (1 - ratio) - N * ratio * (FEE + slip)
+                realized += pnl
+                trades += 1
+                if pnl > 0:
+                    wins += 1
+            else:
+                still.append(pos)
+                unreal += N * (1 - ratio)
+        open_pos = still
+        equity = E0 + realized + unreal
+        cand = entries.get(day)
+        if cand and equity > 0:
+            cand.sort(key=lambda t: t[0])
+            held = set(pos[0] for pos in open_pos)
+            for chg, ci in cand:
+                if len(open_pos) >= maxp:
+                    break
+                if ci in held:
+                    continue
+                c = coins[ci]
+                p = c["P"][day - c["d0"]]
+                N = equity / maxp
+                open_pos.append([ci, p, N, day, p])
+                held.add(ci)
+                realized -= N * (FEE + slip)
+        util += len(open_pos) / float(maxp)
+        eq_end = E0 + realized + unreal
+        curve.append((day, eq_end))
+        if eq_end <= 0:
+            break
+    return curve, trades, wins, util / max(1, len(curve)), d_start, d_end
+
+
+def curve_stats(curve, d_start, d_end):
+    E0 = 100.0
+    end = curve[-1][1]
+    days = max(30, d_end - d_start + 1)
+    if end > 0:
+        ann = 100.0 * ((end / E0) ** (365.0 / days) - 1)
+    else:
+        ann = -100.0
+    peak = E0
+    dd = 0.0
+    for day, e in curve:
+        if e > peak:
+            peak = e
+        d_ = (peak - e) / peak if peak > 0 else 1.0
+        if d_ > dd:
+            dd = d_
+    return 100.0 * (end / E0 - 1), ann, 100.0 * dd
+
+
+def portfolio_mode(recs):
+    fut = load_futures()
+    if not fut:
+        print("Needs futures_list.json (futures mode) and the raw data with tickers.")
+        return
+    funding = load_funding()
+    sym_count = collections.Counter((r.get("sym") or "").upper() for r in recs)
+    coins = []
+    for rec in recs:
+        sym = (rec.get("sym") or "").upper()
+        if not sym or sym not in fut or sym_count[sym] > 1:
+            continue
+        P, removed = clean_price(rec["P"])
+        if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+            continue
+        vals = [v for v in rec["T"] if v is not None]
+        if not vals or (FUT_MIN_PEAK_TVL and max(vals) < FUT_MIN_PEAK_TVL):
+            continue
+        coins.append({"d0": rec["d0"], "P": P, "T": rec["T"], "base": sym,
+                      "min_i": max(0, fut[sym] - rec["d0"])})
+    print("")
+    print("PORTFOLIO SIMULATION (short A on coins with Binance USDT futures) | coins: %d" % len(coins))
+    if not coins:
+        return
+    if funding:
+        have = sum(1 for c in coins if c["base"] in funding)
+        print("Funding: real Binance funding rates found for %d of %d coins (missing days count as 0)." % (have, len(coins)))
+        fmodes = [(None, "no funding"), ("actual", "real funding")]
+    else:
+        print("Funding: funding.json not found, so the funding column ASSUMES the short pays %.2f%% per day." %
+              (-100 * PORT_ASSUMED_FUNDING))
+        fmodes = [(None, "no funding"), ("assumed", "assumed funding")]
+    print("1x margin: a position is sized equity/max_positions; liquidated at +100%% price rise; costs: fee %.2f%% + slippage per side." % (100 * FEE))
+    print("Entries use the same rule as before: signal today, sell at tomorrow's price, exit after the hold or at the stop.")
+    rows = []
+    for (N, thr, H) in PORT_SETS:
+        entries = {}
+        for ci, c in enumerate(coins):
+            P = c["P"]
+            T = c["T"]
+            n = len(P)
+            for i in range(max(N, c["min_i"]), n - 1):
+                if T[i] is not None and T[i - N] is not None and P[i + 1] is not None:
+                    chg = T[i] / T[i - N] - 1
+                    if chg <= -thr:
+                        entries.setdefault(c["d0"] + i + 1, []).append((chg, ci))
+        if not entries:
+            continue
+        for maxp in PORT_MAXP:
+            for stop in PORT_STOPS:
+                for slip in PORT_SLIP:
+                    res = {}
+                    for fm, fname in fmodes:
+                        ent = dict((d, list(v)) for d, v in entries.items())
+                        curve, trades, wins, util, d0_, d1_ = simulate_portfolio(coins, ent, H, maxp, stop, slip, fm, funding)
+                        tot, ann, dd = curve_stats(curve, d0_, d1_)
+                        res[fm] = (tot, ann, dd, trades, wins, util, curve, d0_, d1_)
+                    a = res[None]
+                    b = res[fmodes[1][0]]
+                    rows.append({"set": "N=%d thr=%d%% h=%d" % (N, int(round(thr * 100)), H), "maxp": maxp,
+                                 "stop": "none" if stop is None else "%d%%" % int(round(stop * 100)),
+                                 "slip": slip, "trades": b[3], "win": 100.0 * b[4] / max(1, b[3]),
+                                 "util": 100.0 * b[5], "ret_nf": a[0], "ret_f": b[0], "ann_f": b[1], "dd_f": b[2],
+                                 "curve": b[6], "d0": b[7], "d1": b[8]})
+    rows.sort(key=lambda r: -(r["ann_f"] / max(1.0, r["dd_f"])))
+    first_day = min(r["d0"] for r in rows)
+    last_day = max(r["d1"] for r in rows)
+    print("")
+    print("Period of the simulation: %s to %s (first entries come after each coin's futures listing)" %
+          (datetime.date.fromordinal(first_day + 719163), datetime.date.fromordinal(last_day + 719163)))
+    print("ret = total return %, ann = yearly rate %, dd = worst drop from a peak %, util = average share of slots in use.")
+    print("%-18s %4s %5s %5s %6s %5s %5s | %8s %8s %7s %6s" %
+          ("setting", "maxp", "stop", "slip%", "trades", "win%", "util%", "ret_nofd", "ret_fund", "ann_fd", "dd_fd"))
+    for r in rows[:25]:
+        print("%-18s %4d %5s %5.2f %6d %5.1f %5.1f | %8.1f %8.1f %7.1f %6.1f" %
+              (r["set"], r["maxp"], r["stop"], 100 * r["slip"], r["trades"], r["win"], r["util"],
+               r["ret_nf"], r["ret_f"], r["ann_f"], r["dd_f"]))
+    print("(top 25 of %d runs, sorted by yearly rate / drawdown; all runs are in tvl_portfolio.csv)" % len(rows))
+    print("")
+    print("Year by year for the top 3 (with funding):")
+    for r in rows[:3]:
+        by = {}
+        for day, e in r["curve"]:
+            by[year_of(day)] = e
+        prev = 100.0
+        parts = []
+        for y in sorted(by):
+            parts.append("%d: %.1f%%" % (y, 100.0 * (by[y] / prev - 1)))
+            prev = by[y]
+        print("  %s maxp=%d stop=%s slip=%.2f%% -> %s" % (r["set"], r["maxp"], r["stop"], 100 * r["slip"], "  ".join(parts)))
+    path = os.path.join(OUT_DIR, "tvl_portfolio.csv")
+    with open(path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["setting", "max_positions", "stop", "slippage", "trades", "win_pct", "util_pct",
+                     "ret_no_funding", "ret_funding", "ann_funding", "maxdd_funding"])
+        for r in rows:
+            wr.writerow([r["set"], r["maxp"], r["stop"], r["slip"], r["trades"], "%.2f" % r["win"], "%.1f" % r["util"],
+                         "%.2f" % r["ret_nf"], "%.2f" % r["ret_f"], "%.2f" % r["ann_f"], "%.2f" % r["dd_f"]])
+    print("")
+    print("Saved: " + path)
+
+
 def run_short_var(sig, P, H, min_i, stops):
     n = len(P)
     i = max(0, min_i)
@@ -1801,6 +2100,9 @@ def main():
     if mode == "coverage":
         coverage_mode()
         return
+    if mode == "funding":
+        funding_build(os.path.join(OUT_DIR, "funding.json"))
+        return
     if mode == "probe":
         probe_mode()
         return
@@ -1850,6 +2152,9 @@ def main():
         return
     if mode == "stability":
         stability_report(recs, mcaps)
+        return
+    if mode == "portfolio":
+        portfolio_mode(recs)
         return
     if mode == "control":
         control_mode(recs)
