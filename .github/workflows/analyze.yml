@@ -1,0 +1,58 @@
+name: Run analysis on GitHub
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Which report to run"
+        required: true
+        default: "stability"
+        type: choice
+        options:
+          - report
+          - stability
+          - control
+          - short
+          - coverage
+          - probe
+          - futures-check
+
+permissions:
+  contents: write
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Get the data files from the release
+        run: |
+          for f in tvl_raw.jsonl tvl_cmc.jsonl futures_list.json; do
+            gh release download data --pattern "$f" --repo "$GITHUB_REPOSITORY" || true
+          done
+          ls -l
+
+      - name: Run the report
+        run: |
+          if [ "$MODE" = "report" ]; then
+            python -u tvl_backtest.py | tee "output_report.txt"
+          else
+            python -u tvl_backtest.py "$MODE" | tee "output_$MODE.txt"
+          fi
+
+      - name: Publish the results (small files) in a release called results
+        if: always()
+        run: |
+          gh release view results --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create results --repo "$GITHUB_REPOSITORY" --title "Analysis results" --notes "Text reports and CSV files from the analysis workflow"
+          for f in output_*.txt tvl_results.csv tvl_control.csv tvl_short.csv tvl_short_robust.csv tvl_stability.csv futures_match.csv; do
+            if [ -f "$f" ]; then gh release upload results "$f" --clobber --repo "$GITHUB_REPOSITORY"; fi
+          done
