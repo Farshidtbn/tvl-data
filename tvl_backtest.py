@@ -19,6 +19,9 @@
 #   funding             -> real Binance funding rates (public data) for the futures-eligible coins -> funding.json
 #   portfolio           -> SHORT A portfolio simulation on futures coins: limited open positions, funding, fees,
 #                          slippage, stop-loss, liquidation at +100%, equity curve and drawdown
+#   horizon             -> longer holds (30/45/60/90/120 days) for the key long and short signals
+#   stoploss            -> adverse-move distribution (mean, median, mode, spread) and stop-loss grid for short A,
+#                          best stop chosen before 2024 and checked after 2024
 #   stability           -> time split (before/after 2024), same-day excess and size groups for every signal
 #                          (also printed at the end of the default report)
 #   control             -> SEPARATE control test: TVL signals vs price-only twins
@@ -1435,7 +1438,7 @@ def run_stab(sig, P, H, d0, short, mm, acc, g):
         i += 1
 
 
-def stability_report(recs, mcaps):
+def _stab_core(recs, mcaps):
     coins = []
     for rec in recs:
         if rec.get("skip"):
@@ -1453,7 +1456,7 @@ def stability_report(recs, mcaps):
         coins.append([rec["id"], rec["d0"], P, rec["T"], M, _median(tv), 0])
     if not coins:
         print("No coins for the stability report.")
-        return
+        return None
     meds = sorted(c[5] for c in coins)
     t1 = meds[len(meds) // 3]
     t2 = meds[2 * len(meds) // 3]
@@ -1550,6 +1553,14 @@ def stability_report(recs, mcaps):
                     if Mc is not None:
                         run_stab(cheap, P, H, d0, False, mean_l[H], acc_for(("Bm", W, kf, H)), g)
                         run_stab(cc, P, H, d0, False, mean_l[H], acc_for(("C", W, kf, H)), g)
+    return coins, agg, gb, t1, t2
+
+
+def stability_report(recs, mcaps):
+    res_ = _stab_core(recs, mcaps)
+    if res_ is None:
+        return
+    coins, agg, gb, t1, t2 = res_
     print("")
     print("STABILITY | coins: %d | split date: 2024-01-01 | size cut points (median TVL, USD): %.0f and %.0f"
           % (len(coins), t1, t2))
@@ -1901,6 +1912,249 @@ def portfolio_mode(recs):
     print("Saved: " + path)
 
 
+HORIZONS = [30, 45, 60, 90, 120]
+HZ_SETS = [("SA", 30, 0.30), ("SA", 30, 0.20), ("SA", 14, 0.30), ("SA", 30, 0.10),
+           ("A", 30, 0.30), ("B", 60, 0.50), ("B", 90, 0.50), ("SB", 90, 0.70)]
+SL_SETS = [(30, 0.30, 30), (30, 0.20, 30), (30, 0.10, 30), (14, 0.30, 30), (30, 0.30, 60)]
+SL_GRID = [0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.75, 1.00]
+
+
+def horizon_mode(recs, mcaps):
+    global HOLDS
+    old = HOLDS
+    HOLDS = list(HORIZONS)
+    try:
+        res_ = _stab_core(recs, mcaps)
+    finally:
+        HOLDS = old
+    if res_ is None:
+        return
+    coins, agg, gb, t1, t2 = res_
+    print("")
+    print("HORIZON TEST | coins: %d | holds: %s days | fee per side: %.2f%%" % (len(coins), HORIZONS, FEE * 100))
+    print("base = mean return of the same trade on ANY day; exc = minus the same-day average of all coins; pre/post = before/from 2024-01-01.")
+    print("Longer holds lose the most recent signals (their exit is after the data ends), so n and the post column get smaller.")
+    for sg, p1, p2 in HZ_SETS:
+        short = sg in ("SA", "SB")
+        if sg in ("A", "SA"):
+            name = "%s: TVL lookback %d days, change %d%%" % (sg, p1, int(round(p2 * 100)))
+        else:
+            name = "%s: window %d days, factor %.2f" % (sg, p1, p2)
+        print("")
+        print("=== " + name + " ===")
+        print("%5s %7s %7s %7s %7s | %6s %6s | %6s %6s | %7s %7s %7s" %
+              ("hold", "n", "avg", "base", "exc", "n_pre", "e_pre", "n_post", "e_post", "edge_s", "edge_m", "edge_l"))
+        for H in HORIZONS:
+            a = agg.get((sg, p1, p2, H))
+            if not a or a[0] == 0:
+                print("%5d  no trades" % H)
+                continue
+            bg = gb[("all", H, "s" if short else "l")]
+            tot_n = sum(x[0] for x in bg)
+            tot_s = sum(x[1] for x in bg)
+            base = 100.0 * tot_s / tot_n if tot_n else 0.0
+            avg = 100.0 * a[1] / a[0]
+            exc = 100.0 * a[2] / a[0]
+            epre = 100.0 * a[5] / a[3] if a[3] else None
+            epost = 100.0 * a[8] / a[6] if a[6] else None
+            edges = []
+            for gi in range(3):
+                if a[9 + gi] >= 30 and bg[gi][0]:
+                    edges.append(100.0 * a[12 + gi] / a[9 + gi] - 100.0 * bg[gi][1] / bg[gi][0])
+                else:
+                    edges.append(None)
+            print("%5d %7d %7.2f %7.2f %7.2f | %6d %s | %6d %s | %s %s %s" %
+                  (H, a[0], avg, base, exc, a[3], fmt(epre), a[6], fmt(epost), fmt(edges[0]), fmt(edges[1]), fmt(edges[2])))
+
+
+def _quant(sv, q):
+    if not sv:
+        return 0.0
+    return sv[min(len(sv) - 1, int(q * (len(sv) - 1)))]
+
+
+def _mode_center(vals, width):
+    if not vals:
+        return 0.0
+    c = collections.Counter(int(math.floor(v / width)) for v in vals)
+    k = c.most_common(1)[0][0]
+    return (k + 0.5) * width
+
+
+def _mean_std(vals):
+    n = len(vals)
+    if n == 0:
+        return 0.0, 0.0
+    mu = sum(vals) / n
+    var = sum((v - mu) ** 2 for v in vals) / n
+    return mu, math.sqrt(var)
+
+
+def path_scan(P, e, H, grid):
+    # entry at P[e]; returns (max rise, [exit ratio per stop or None]) over days 1..H
+    pe = P[e]
+    mae = 0.0
+    ex = [None] * len(grid)
+    for d in range(1, H + 1):
+        p = P[e + d]
+        if p is None:
+            continue
+        r = p / pe - 1.0
+        if r > mae:
+            mae = r
+        for k in range(len(grid)):
+            if ex[k] is None:
+                if r >= grid[k]:
+                    ex[k] = p / pe
+                else:
+                    break
+    return mae, ex
+
+
+def stop_returns(pe, px, ex, grid):
+    # closeFill: exit at the first daily close beyond the stop, loss capped at liquidation (+100%).
+    # levelFill: exit exactly at the stop level (best case, no gaps). The last grid value is liquidation only.
+    rc = []
+    rl = []
+    last = len(grid) - 1
+    for k in range(len(grid)):
+        if ex[k] is not None:
+            ratio_c = min(ex[k], 2.0)
+            ratio_l = 1.0 + grid[k] if k < last else 2.0
+        else:
+            ratio_c = min(px / pe, 2.0)
+            ratio_l = ratio_c
+        rc.append((1 - FEE) - ratio_c * (1 + FEE))
+        rl.append((1 - FEE) - ratio_l * (1 + FEE))
+    return rc, rl
+
+
+def stoploss_mode(recs):
+    fut = load_futures()
+    sym_count = collections.Counter((r.get("sym") or "").upper() for r in recs)
+
+    def sel_all(rec):
+        return 0
+
+    def sel_fut(rec):
+        if not fut:
+            return None
+        sym = (rec.get("sym") or "").upper()
+        if not sym or sym not in fut or sym_count[sym] > 1:
+            return None
+        vals = [v for v in rec["T"] if v is not None]
+        if not vals or (FUT_MIN_PEAK_TVL and max(vals) < FUT_MIN_PEAK_TVL):
+            return None
+        return max(0, fut[sym] - rec["d0"])
+    groups = [("ALL COINS", sel_all)]
+    if fut:
+        groups.append(("FUTURES COINS (unique ticker, peak TVL ok)", sel_fut))
+    grid = SL_GRID
+    print("")
+    print("STOP-LOSS STUDY for short A | stops are checked on DAILY CLOSES (a real stop can trigger inside the day).")
+    print("adverse move = highest rise of the price above the entry during the hold. Stop 100%% row = liquidation only.".replace("%%", "%"))
+    print("avg/std = average return divided by its spread. edge = avg minus the same stop applied to ANY-day shorts.")
+    for gname, sel in groups:
+        prep = []
+        for rec in recs:
+            if rec.get("skip"):
+                continue
+            min_i = sel(rec)
+            if min_i is None:
+                continue
+            P, removed = clean_price(rec["P"])
+            if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+                continue
+            prep.append((rec["d0"], P, rec["T"], min_i))
+        print("")
+        print("######## %s | coins: %d ########" % (gname, len(prep)))
+        base_cache = {}
+        for (N, thr, H) in SL_SETS:
+            if H not in base_cache:
+                bs = [0.0] * len(grid)
+                bc = 0
+                for d0, P, T, min_i in prep:
+                    n = len(P)
+                    for j in range(min_i, n - H):
+                        pe = P[j]
+                        px = P[j + H]
+                        if pe is None or px is None:
+                            continue
+                        mae, ex = path_scan(P, j, H, grid)
+                        rr, rr_l = stop_returns(pe, px, ex, grid)
+                        for k in range(len(grid)):
+                            bs[k] += rr[k]
+                        bc += 1
+                base_cache[H] = [x / bc for x in bs] if bc else [0.0] * len(grid)
+            base = base_cache[H]
+            trades = []
+            for d0, P, T, min_i in prep:
+                n = len(P)
+                chg = [None] * n
+                for i in range(N, n):
+                    if T[i] is not None and T[i - N] is not None:
+                        chg[i] = T[i] / T[i - N] - 1
+                i = max(0, min_i)
+                lim = n - 1 - H
+                while i < lim:
+                    if chg[i] is not None and chg[i] <= -thr:
+                        e = i + 1
+                        pe = P[e]
+                        px = P[e + H]
+                        if pe is not None and px is not None:
+                            mae, ex = path_scan(P, e, H, grid)
+                            rc_, rl_ = stop_returns(pe, px, ex, grid)
+                            trades.append((d0 + e, mae, rc_, (1 - FEE) - (px / pe) * (1 + FEE), rl_))
+                            i += 1 + H
+                            continue
+                    i += 1
+            print("")
+            print("=== short A: TVL fall %d%% over %d days, hold %d days | %s | trades: %d ===" %
+                  (int(round(thr * 100)), N, H, gname.split(" (")[0], len(trades)))
+            if len(trades) < 30:
+                print("  too few trades")
+                continue
+            mae_s = sorted(100.0 * t[1] for t in trades)
+            mu, sd = _mean_std(mae_s)
+            q1, q3 = _quant(mae_s, 0.25), _quant(mae_s, 0.75)
+            print("adverse move %%: mean %.1f  median %.1f  mode %.1f  std %.1f  IQR %.1f | p90 %.1f  p95 %.1f  p99 %.1f" %
+                  (mu, _quant(mae_s, 0.5), _mode_center(mae_s, 2.5), sd, q3 - q1,
+                   _quant(mae_s, 0.9), _quant(mae_s, 0.95), _quant(mae_s, 0.99)))
+            print("share of trades whose price rose at least:  10%%: %.1f  20%%: %.1f  50%%: %.1f  100%%: %.1f" %
+                  tuple(100.0 * sum(1 for t in trades if t[1] >= x) / len(trades) for x in (0.1, 0.2, 0.5, 1.0)))
+            last = [100.0 * t[2][-1] for t in trades]
+            ls = sorted(last)
+            mu2, sd2 = _mean_std(ls)
+            print("return %% (liquidation only): mean %.2f  median %.2f  mode %.1f  std %.1f  IQR %.1f" %
+                  (mu2, _quant(ls, 0.5), _mode_center(ls, 5.0), sd2, _quant(ls, 0.75) - _quant(ls, 0.25)))
+            print("%6s %6s %7s %7s %7s %7s %8s %7s | %7s %7s" %
+                  ("stop", "hit%", "avg_cls", "avg_lvl", "med", "std", "avg/std", "edge", "pre", "post"))
+            print("(avg_cls = exit at the first daily close beyond the stop, loss capped at -100%; avg_lvl = exit exactly at the stop level)")
+            pre = [t for t in trades if t[0] < STAB_SPLIT]
+            post = [t for t in trades if t[0] >= STAB_SPLIT]
+            stats = []
+            for k, sv in enumerate(grid):
+                rk = [100.0 * t[2][k] for t in trades]
+                mu_k, sd_k = _mean_std(rk)
+                med_k = _quant(sorted(rk), 0.5)
+                hit = 100.0 * sum(1 for t in trades if t[1] >= sv) / len(trades)
+                a_pre = sum(100.0 * t[2][k] for t in pre) / len(pre) if pre else None
+                a_post = sum(100.0 * t[2][k] for t in post) / len(post) if post else None
+                edge = mu_k - 100.0 * base[k]
+                stats.append((sv, hit, mu_k, med_k, sd_k, edge, a_pre, a_post))
+                label = "%d%%" % int(round(sv * 100)) if k < len(grid) - 1 else "liq"
+                avg_l = sum(100.0 * t[4][k] for t in trades) / len(trades)
+                print("%6s %6.1f %7.2f %7.2f %7.2f %7.1f %8.3f %7.2f | %s %s" %
+                      (label, hit, mu_k, avg_l, med_k, sd_k, mu_k / sd_k if sd_k else 0.0, edge, fmt(a_pre), fmt(a_post)))
+            if pre and post:
+                best = max(stats, key=lambda t: t[6] if t[6] is not None else -1e9)
+                bestpost = max(stats, key=lambda t: t[7] if t[7] is not None else -1e9)
+                liq = stats[-1]
+                print("best stop chosen on pre-2024 trades: %s -> pre %.2f, post %.2f (liquidation-only post: %.2f; best possible post, looking ahead: stop %d%% = %.2f)" %
+                      ("liq" if best[0] >= 1.0 else "%d%%" % int(round(best[0] * 100)), best[6], best[7], liq[7],
+                       int(round(bestpost[0] * 100)), bestpost[7]))
+
+
 def run_short_var(sig, P, H, min_i, stops):
     n = len(P)
     i = max(0, min_i)
@@ -1919,7 +2173,7 @@ def run_short_var(sig, P, H, min_i, stops):
                     for d in range(1, H + 1):
                         pd = P[i + 1 + d]
                         if pd is not None and pd / pe - 1 >= s:
-                            r = (1 - FEE) - (pd / pe) * (1 + FEE)
+                            r = (1 - FEE) - min(pd / pe, 2.0) * (1 + FEE)
                             break
                     st[k].append(r)
                 i += 1 + H
@@ -1970,7 +2224,7 @@ def short_collect(recs, sel):
                         for d in range(1, H + 1):
                             pd = P[j + d]
                             if pd is not None and pd / a - 1 >= s_:
-                                r = (1 - FEE) - (pd / a) * (1 + FEE)
+                                r = (1 - FEE) - min(pd / a, 2.0) * (1 + FEE)
                                 break
                         base_st[H][k][0] += 1
                         base_st[H][k][1] += r
@@ -2155,6 +2409,12 @@ def main():
         return
     if mode == "portfolio":
         portfolio_mode(recs)
+        return
+    if mode == "horizon":
+        horizon_mode(recs, mcaps)
+        return
+    if mode == "stoploss":
+        stoploss_mode(recs)
         return
     if mode == "control":
         control_mode(recs)
