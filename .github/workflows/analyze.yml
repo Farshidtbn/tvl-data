@@ -13,6 +13,8 @@ on:
           - stability
           - control
           - short
+          - funding
+          - portfolio
           - coverage
           - probe
           - futures-check
@@ -36,7 +38,7 @@ jobs:
 
       - name: Get the data files from the release
         run: |
-          for f in tvl_raw.jsonl tvl_cmc.jsonl futures_list.json; do
+          for f in tvl_raw.jsonl tvl_cmc.jsonl futures_list.json funding.json; do
             gh release download data --pattern "$f" --repo "$GITHUB_REPOSITORY" || true
           done
           ls -l
@@ -49,10 +51,15 @@ jobs:
             python -u tvl_backtest.py "$MODE" | tee "output_$MODE.txt"
           fi
 
+      - name: Keep the funding file for later runs
+        if: always()
+        run: |
+          if [ -f funding.json ]; then gh release upload data funding.json --clobber --repo "$GITHUB_REPOSITORY"; fi
+
       - name: Publish the results (small files) in a release called results
         if: always()
         run: |
           gh release view results --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create results --repo "$GITHUB_REPOSITORY" --title "Analysis results" --notes "Text reports and CSV files from the analysis workflow"
-          for f in output_*.txt tvl_results.csv tvl_control.csv tvl_short.csv tvl_short_robust.csv tvl_stability.csv futures_match.csv; do
+          for f in output_*.txt tvl_results.csv tvl_control.csv tvl_short.csv tvl_short_robust.csv tvl_stability.csv tvl_portfolio.csv futures_match.csv; do
             if [ -f "$f" ]; then gh release upload results "$f" --clobber --repo "$GITHUB_REPOSITORY"; fi
           done
