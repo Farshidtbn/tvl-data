@@ -47,11 +47,24 @@ jobs:
 
       - name: Run the report
         run: |
+          set -o pipefail
           if [ "$MODE" = "report" ]; then
             python -u tvl_backtest.py | tee "output_report.txt"
           else
             python -u tvl_backtest.py "$MODE" | tee "output_$MODE.txt"
           fi
+
+      - name: Show the result on the run page
+        if: always()
+        run: |
+          for f in output_*.txt; do
+            if [ -f "$f" ]; then
+              echo "## $f" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              head -c 900000 "$f" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       - name: Keep the funding file for later runs
         if: always()
