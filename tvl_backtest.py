@@ -22,6 +22,8 @@
 #   horizon             -> longer holds (30/45/60/90/120 days) for the key long and short signals
 #   stoploss            -> adverse-move distribution (mean, median, mode, spread) and stop-loss grid for short A,
 #                          best stop chosen before 2024 and checked after 2024
+#   exits               -> short A exit rules: none, stop, trailing stop, target and combinations (leverage 1x),
+#                          conservative and optimistic fills, before/after 2024, all coins and futures coins
 #   stability           -> time split (before/after 2024), same-day excess and size groups for every signal
 #                          (also printed at the end of the default report)
 #   control             -> SEPARATE control test: TVL signals vs price-only twins
@@ -2155,6 +2157,148 @@ def stoploss_mode(recs):
                        int(round(bestpost[0] * 100)), bestpost[7]))
 
 
+EX_SETS = [(30, 0.30, 30), (30, 0.30, 45), (30, 0.30, 60), (14, 0.30, 60)]
+EX_STOPS = [None, 0.2, 0.3, 0.5]
+EX_TRAILS = [None, (0.0, 0.3), (0.0, 0.5), (0.2, 0.15), (0.2, 0.3), (0.3, 0.2)]   # (profit needed before it starts, distance)
+EX_TARGETS = [None, 0.3, 0.5, 0.7]
+
+
+def exit_sim(path, S, TR, T):
+    # path: price ratio to the entry for days 1..H (None = missing). Returns (conservative ratio, optimistic ratio).
+    # conservative: stop and trailing stop exit at the first daily close beyond the level (loss capped at +100%).
+    # optimistic: they exit exactly at their level. A target always exits at its level. Liquidation at +100%.
+    m_ = 1.0
+    last = None
+    A, Y = TR if TR else (None, None)
+    for r in path:
+        if r is None:
+            continue
+        last = r
+        if S is not None and r >= 1 + S:
+            return min(r, 2.0), 1 + S
+        if TR is not None and (1 - m_) >= A and r >= m_ * (1 + Y):
+            return min(r, 2.0), m_ * (1 + Y)
+        if r >= 2.0:
+            return 2.0, 2.0
+        if T is not None and r <= 1 - T:
+            return 1 - T, 1 - T
+        if r < m_:
+            m_ = r
+    f = path[-1] if path[-1] is not None else last
+    return min(f, 2.0), min(f, 2.0)
+
+
+def exit_name(S, TR, T):
+    a = "stop %d%%" % int(round(S * 100)) if S else "no stop"
+    if TR:
+        b = "trailing %d%%" % int(round(TR[1] * 100))
+        if TR[0]:
+            b += " after %d%% profit" % int(round(TR[0] * 100))
+    else:
+        b = "no trailing"
+    c = "target %d%%" % int(round(T * 100)) if T else "no target"
+    return a + " + " + b + " + " + c
+
+
+def exits_mode(recs):
+    fut = load_futures()
+    sym_count = collections.Counter((r.get("sym") or "").upper() for r in recs)
+
+    def sel_all(rec):
+        return 0
+
+    def sel_fut(rec):
+        if not fut:
+            return None
+        sym = (rec.get("sym") or "").upper()
+        if not sym or sym not in fut or sym_count[sym] > 1:
+            return None
+        vals = [v for v in rec["T"] if v is not None]
+        if not vals or (FUT_MIN_PEAK_TVL and max(vals) < FUT_MIN_PEAK_TVL):
+            return None
+        return max(0, fut[sym] - rec["d0"])
+    groups = [("ALL COINS", sel_all)]
+    if fut:
+        groups.append(("FUTURES COINS (unique ticker, peak TVL ok)", sel_fut))
+    print("")
+    print("EXIT RULES for short A | leverage 1x (liquidation at +100%%) | fee %.2f%% per side | no funding, daily closes only" % (FEE * 100))
+    print("cons = stop and trailing stop exit at the first daily close beyond the level; opt = they exit exactly at the level.")
+    print("A target always exits at its level. min = the smaller of cons and opt (the ranking key). pre/post use cons.")
+    for gname, sel in groups:
+        prep = []
+        for rec in recs:
+            if rec.get("skip"):
+                continue
+            min_i = sel(rec)
+            if min_i is None:
+                continue
+            P, removed = clean_price(rec["P"])
+            if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+                continue
+            prep.append((rec["d0"], P, rec["T"], min_i))
+        print("")
+        print("######## %s | coins: %d ########" % (gname, len(prep)))
+        for (N, thr, H) in EX_SETS:
+            tr = []
+            for d0, P, T, min_i in prep:
+                n = len(P)
+                chg = [None] * n
+                for i in range(N, n):
+                    if T[i] is not None and T[i - N] is not None:
+                        chg[i] = T[i] / T[i - N] - 1
+                i = max(0, min_i)
+                lim = n - 1 - H
+                while i < lim:
+                    if chg[i] is not None and chg[i] <= -thr:
+                        e = i + 1
+                        pe = P[e]
+                        px = P[e + H]
+                        if pe is not None and px is not None:
+                            path = [(P[e + d] / pe if P[e + d] is not None else None) for d in range(1, H + 1)]
+                            tr.append((d0 + e, path))
+                            i += 1 + H
+                            continue
+                    i += 1
+            print("")
+            print("=== short A: TVL fall %d%% over %d days, hold %d days | %s | trades: %d ===" %
+                  (int(round(thr * 100)), N, H, gname.split(" (")[0], len(tr)))
+            if len(tr) < 30:
+                print("  too few trades")
+                continue
+            rows = []
+            for S in EX_STOPS:
+                for TR in EX_TRAILS:
+                    for T in EX_TARGETS:
+                        cs = []
+                        os_ = []
+                        pre = []
+                        post = []
+                        for day, path in tr:
+                            c, o = exit_sim(path, S, TR, T)
+                            rc = (1 - FEE) - c * (1 + FEE)
+                            ro = (1 - FEE) - o * (1 + FEE)
+                            cs.append(rc)
+                            os_.append(ro)
+                            (pre if day < STAB_SPLIT else post).append(rc)
+                        ac = 100.0 * sum(cs) / len(cs)
+                        ao = 100.0 * sum(os_) / len(os_)
+                        ap = 100.0 * sum(pre) / len(pre) if pre else None
+                        aq = 100.0 * sum(post) / len(post) if post else None
+                        rows.append((min(ac, ao), ac, ao, ap, aq, S, TR, T))
+            base = [r for r in rows if r[5] is None and r[6] is None and r[7] is None][0]
+            print("none: cons %.2f opt %.2f pre %s post %s" % (base[1], base[2], fmt(base[3]).strip(), fmt(base[4]).strip()))
+            print("%-58s %7s %7s %7s | %7s %7s" % ("rule", "min", "cons", "opt", "pre", "post"))
+            srt = sorted(rows, key=lambda r: -r[0])
+            for r in srt[:7]:
+                print("%-58s %7.2f %7.2f %7.2f | %s %s" % (exit_name(r[5], r[6], r[7]), r[0], r[1], r[2], fmt(r[3]), fmt(r[4])))
+            fam = (("stop only", [r for r in rows if r[5] is not None and r[6] is None and r[7] is None]),
+                   ("trailing only", [r for r in rows if r[5] is None and r[6] is not None and r[7] is None]),
+                   ("target only", [r for r in rows if r[5] is None and r[6] is None and r[7] is not None]))
+            for nm, lst in fam:
+                r = max(lst, key=lambda t: t[0])
+                print("best %-13s %-44s %7.2f %7.2f %7.2f | %s %s" % (nm, exit_name(r[5], r[6], r[7]), r[0], r[1], r[2], fmt(r[3]), fmt(r[4])))
+
+
 def run_short_var(sig, P, H, min_i, stops):
     n = len(P)
     i = max(0, min_i)
@@ -2415,6 +2559,9 @@ def main():
         return
     if mode == "stoploss":
         stoploss_mode(recs)
+        return
+    if mode == "exits":
+        exits_mode(recs)
         return
     if mode == "control":
         control_mode(recs)
