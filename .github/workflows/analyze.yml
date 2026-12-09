@@ -17,6 +17,7 @@ on:
           - portfolio
           - horizon
           - stoploss
+          - exits
           - coverage
           - probe
           - futures-check
