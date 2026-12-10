@@ -18,6 +18,7 @@ on:
           - horizon
           - stoploss
           - exits
+          - leverage
           - coverage
           - probe
           - futures-check
