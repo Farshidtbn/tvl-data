@@ -22,6 +22,8 @@
 #   horizon             -> longer holds (30/45/60/90/120 days) for the key long and short signals
 #   stoploss            -> adverse-move distribution (mean, median, mode, spread) and stop-loss grid for short A,
 #                          best stop chosen before 2024 and checked after 2024
+#   leverage            -> futures short A portfolio: best leverage, margin share, max positions and exit rule,
+#                          with reward/risk, profit factor, liquidations, drawdown (funding real or assumed)
 #   exits               -> short A exit rules: none, stop, trailing stop, target and combinations (leverage 1x),
 #                          conservative and optimistic fills, before/after 2024, all coins and futures coins
 #   stability           -> time split (before/after 2024), same-day excess and size groups for every signal
@@ -2299,6 +2301,230 @@ def exits_mode(recs):
                 print("best %-13s %-44s %7.2f %7.2f %7.2f | %s %s" % (nm, exit_name(r[5], r[6], r[7]), r[0], r[1], r[2], fmt(r[3]), fmt(r[4])))
 
 
+LEV_SETS = [(30, 0.30, 30), (30, 0.30, 60), (14, 0.30, 60)]
+LEV_LEVELS = [1, 2, 3, 5]
+LEV_MAXP = [5, 10, 20]
+LEV_USE = [0.5, 1.0]     # share of equity used as margin when all slots are full
+LEV_RULES = [("none", None, None, None), ("stop 30%", 0.3, None, None), ("stop 50%", 0.5, None, None),
+             ("trailing 30% after 20% profit", None, (0.2, 0.3), None)]
+LEV_FILLS = ["cons", "opt"]
+LEV_SLIP = 0.001
+LEV_MMR = 0.01           # maintenance margin: liquidation when the price rises 100%/leverage minus this
+
+
+def simulate_lev(coins, entries, H, maxp, use, L, S, TR, T, fill, slip, fmode, funding):
+    E0 = 100.0
+    f = use / float(maxp)
+    liqlevel = max(0.01, 1.0 / L - LEV_MMR)
+    d_start = min(entries)
+    d_end = max(c["d0"] + len(c["P"]) - 1 for c in coins)
+    A, Y = TR if TR else (None, None)
+    realized = 0.0
+    open_pos = []
+    curve = []
+    rets = []
+    liqs = 0
+    util = 0.0
+    for day in range(d_start, d_end + 1):
+        still = []
+        unreal = 0.0
+        for pos in open_pos:
+            c = coins[pos["ci"]]
+            idx = day - c["d0"]
+            p = c["P"][idx] if 0 <= idx < len(c["P"]) else None
+            if p is None:
+                p = pos["last"]
+            pos["last"] = p
+            if day > pos["eday"]:
+                if fmode == "actual":
+                    fr = pos["N"] * funding.get(c["base"], {}).get(day, 0.0)
+                elif fmode == "assumed":
+                    fr = pos["N"] * PORT_ASSUMED_FUNDING
+                else:
+                    fr = 0.0
+                realized += fr
+                pos["fund"] += fr
+            r = p / pos["pe"]
+            adv = r - 1.0
+            liquidated = False
+            ratio = None
+            if S is not None and S < liqlevel and adv >= S:
+                if fill == "opt":
+                    ratio = 1.0 + S
+                elif adv >= liqlevel:
+                    liquidated = True
+                else:
+                    ratio = r
+            elif TR is not None and (1.0 - pos["mn"]) >= A and r >= pos["mn"] * (1.0 + Y):
+                lvl = pos["mn"] * (1.0 + Y)
+                if fill == "opt" and lvl - 1.0 < liqlevel:
+                    ratio = lvl
+                elif adv >= liqlevel:
+                    liquidated = True
+                else:
+                    ratio = r
+            elif adv >= liqlevel:
+                liquidated = True
+            elif T is not None and r <= 1.0 - T:
+                ratio = 1.0 - T
+            elif day - pos["eday"] >= H:
+                ratio = r
+            if liquidated or ratio is not None:
+                if liquidated:
+                    pnl = -pos["Mg"]
+                    liqs += 1
+                else:
+                    pnl = pos["N"] * (1.0 - ratio) - pos["N"] * ratio * (FEE + slip)
+                realized += pnl
+                rets.append((pnl - pos["cost"] + pos["fund"], pos["Mg"]))
+            else:
+                if r < pos["mn"]:
+                    pos["mn"] = r
+                still.append(pos)
+                unreal += pos["N"] * (1.0 - r)
+        open_pos = still
+        equity = E0 + realized + unreal
+        cand = entries.get(day)
+        if cand and equity > 0:
+            held = set(pos["ci"] for pos in open_pos)
+            for chg, ci in sorted(cand, key=lambda t: t[0]):
+                if len(open_pos) >= maxp:
+                    break
+                if ci in held:
+                    continue
+                c = coins[ci]
+                p = c["P"][day - c["d0"]]
+                Mg = equity * f
+                N = Mg * L
+                cost = N * (FEE + slip)
+                realized -= cost
+                open_pos.append({"ci": ci, "pe": p, "N": N, "Mg": Mg, "eday": day, "last": p, "mn": 1.0,
+                                 "fund": 0.0, "cost": cost})
+                held.add(ci)
+        util += len(open_pos) * f
+        eq_end = E0 + realized + unreal
+        curve.append((day, eq_end))
+        if eq_end <= 0:
+            break
+    return curve, rets, liqs, util / max(1, len(curve)), d_start, d_end
+
+
+def leverage_mode(recs):
+    fut = load_futures()
+    if not fut:
+        print("Needs futures_list.json (futures mode).")
+        return
+    funding = load_funding()
+    sym_count = collections.Counter((r.get("sym") or "").upper() for r in recs)
+    coins = []
+    for rec in recs:
+        sym = (rec.get("sym") or "").upper()
+        if not sym or sym not in fut or sym_count[sym] > 1:
+            continue
+        P, removed = clean_price(rec["P"])
+        if sum(1 for v in P if v is not None) < MIN_COMMON_DAYS:
+            continue
+        vals = [v for v in rec["T"] if v is not None]
+        if not vals or (FUT_MIN_PEAK_TVL and max(vals) < FUT_MIN_PEAK_TVL):
+            continue
+        coins.append({"d0": rec["d0"], "P": P, "T": rec["T"], "base": sym, "min_i": max(0, fut[sym] - rec["d0"])})
+    print("")
+    print("LEVERAGE AND MARGIN STUDY (short A on coins with Binance USDT futures) | coins: %d" % len(coins))
+    if not coins:
+        return
+    if funding:
+        fm = "actual"
+        print("Funding: real Binance funding rates for %d of %d coins (missing days count as 0)." %
+              (sum(1 for c in coins if c["base"] in funding), len(coins)))
+    else:
+        fm = "assumed"
+        print("Funding: funding.json not found; ASSUMING the short pays %.2f%% per day." % (-100 * PORT_ASSUMED_FUNDING))
+    print("Isolated margin. Position margin = equity x (margin share / max positions); notional = margin x leverage.")
+    print("Liquidation when the price rises by 100%%/leverage minus %.1f%% (maintenance margin); a liquidated position loses all its margin." % (100 * LEV_MMR))
+    print("cons = stops exit at the first daily close beyond the level; opt = exactly at the level. Targets exit at their level.")
+    print("Costs: fee %.2f%% + slippage %.2f%% per side on the notional. Daily closes only: intraday liquidations are NOT seen." % (100 * FEE, 100 * LEV_SLIP))
+    rows = []
+    for (N, thr, H) in LEV_SETS:
+        entries = {}
+        for ci, c in enumerate(coins):
+            P = c["P"]
+            T = c["T"]
+            n = len(P)
+            for i in range(max(N, c["min_i"]), n - 1):
+                if T[i] is not None and T[i - N] is not None and P[i + 1] is not None:
+                    chg = T[i] / T[i - N] - 1
+                    if chg <= -thr:
+                        entries.setdefault(c["d0"] + i + 1, []).append((chg, ci))
+        if not entries:
+            continue
+        for L in LEV_LEVELS:
+            for maxp in LEV_MAXP:
+                for use in LEV_USE:
+                    for rname, S, TR, T in LEV_RULES:
+                        for fill in (LEV_FILLS if (S is not None or TR is not None) else ["cons"]):
+                            curve, rets, liqs, util, d0_, d1_ = simulate_lev(coins, entries, H, maxp, use, L, S, TR, T, fill, LEV_SLIP, fm, funding)
+                            tot, ann, dd = curve_stats(curve, d0_, d1_)
+                            wins = [r for r in rets if r[0] > 0]
+                            loss = [r for r in rets if r[0] <= 0]
+                            nt = len(rets)
+                            aw = 100.0 * sum(r[0] / r[1] for r in wins) / len(wins) if wins else 0.0
+                            al = 100.0 * sum(r[0] / r[1] for r in loss) / len(loss) if loss else 0.0
+                            gp = sum(r[0] for r in wins)
+                            gl = -sum(r[0] for r in loss)
+                            rows.append({"set": "N=%d thr=%d%% h=%d" % (N, int(round(thr * 100)), H), "L": L, "maxp": maxp,
+                                         "use": use, "rule": rname, "fill": fill, "ret": tot, "ann": ann, "dd": dd,
+                                         "trades": nt, "win": 100.0 * len(wins) / max(1, nt), "aw": aw, "al": al,
+                                         "rr": (aw / abs(al)) if al else 0.0, "pf": (gp / gl) if gl > 0 else 0.0,
+                                         "liq": 100.0 * liqs / max(1, nt), "util": 100.0 * util,
+                                         "calmar": ann / max(1.0, dd)})
+    first = "%-18s %2s %4s %4s %-30s %5s | %7s %7s %6s | %6s %5s %6s %6s %5s %5s %5s"
+    head = first % ("setting", "L", "maxp", "use", "rule", "fill", "ret", "ann", "dd", "trades", "win%", "avgW", "avgL", "R/R", "PF", "liq%")
+
+    def line(r):
+        return first % (r["set"], r["L"], r["maxp"], "%.1f" % r["use"], r["rule"], r["fill"],
+                        "%.1f" % r["ret"], "%.1f" % r["ann"], "%.1f" % r["dd"], r["trades"], "%.1f" % r["win"],
+                        "%.1f" % r["aw"], "%.1f" % r["al"], "%.2f" % r["rr"], "%.2f" % r["pf"], "%.1f" % r["liq"])
+    print("")
+    print("ret = total return %, ann = yearly rate %, dd = worst drop %, avgW/avgL = average win / loss on the margin of a trade (%),")
+    print("R/R = avgW / |avgL|, PF = profit factor (gross profit / gross loss), liq% = share of trades liquidated.")
+    for fl in ("cons", "opt"):
+        sub = [r for r in rows if r["fill"] == fl or r["rule"] == "none"]
+        if fl == "opt":
+            sub = [r for r in rows if r["fill"] == "opt"]
+        print("")
+        print("=== BEST ROW PER LEVERAGE (by ann/dd), fill = %s ===" % fl)
+        print(head)
+        for L in LEV_LEVELS:
+            ss = [r for r in sub if r["L"] == L]
+            if ss:
+                print(line(max(ss, key=lambda r: r["calmar"])))
+    cons = [r for r in rows if r["fill"] == "cons"]
+    print("")
+    print("=== TOP 15 BY ann/dd, fill = cons ===")
+    print(head)
+    for r in sorted(cons, key=lambda r: -r["calmar"])[:15]:
+        print(line(r))
+    print("")
+    print("=== TOP 10 WITH WORST DROP <= 25%, fill = cons, by yearly rate ===")
+    print(head)
+    ok = [r for r in cons if r["dd"] <= 25.0]
+    for r in sorted(ok, key=lambda r: -r["ann"])[:10]:
+        print(line(r))
+    if not ok:
+        print("no configuration stayed within a 25% drop")
+    path = os.path.join(OUT_DIR, "tvl_leverage.csv")
+    with open(path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["setting", "leverage", "max_positions", "margin_share", "rule", "fill", "ret", "ann", "maxdd",
+                     "trades", "win_pct", "avg_win", "avg_loss", "reward_risk", "profit_factor", "liq_pct", "util_pct"])
+        for r in rows:
+            wr.writerow([r["set"], r["L"], r["maxp"], r["use"], r["rule"], r["fill"], "%.2f" % r["ret"], "%.2f" % r["ann"],
+                         "%.2f" % r["dd"], r["trades"], "%.1f" % r["win"], "%.2f" % r["aw"], "%.2f" % r["al"],
+                         "%.3f" % r["rr"], "%.3f" % r["pf"], "%.2f" % r["liq"], "%.1f" % r["util"]])
+    print("")
+    print("Saved: " + path)
+
+
 def run_short_var(sig, P, H, min_i, stops):
     n = len(P)
     i = max(0, min_i)
@@ -2562,6 +2788,9 @@ def main():
         return
     if mode == "exits":
         exits_mode(recs)
+        return
+    if mode == "leverage":
+        leverage_mode(recs)
         return
     if mode == "control":
         control_mode(recs)
