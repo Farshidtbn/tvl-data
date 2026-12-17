@@ -1,0 +1,85 @@
+name: Collect data every day
+
+on:
+  schedule:
+    - cron: "20 2 * * *"
+    - cron: "40 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "collect = new periods + gap retry, gaps = only retry the gaps, collect-status = report"
+        required: true
+        default: "collect"
+        type: choice
+        options:
+          - collect
+          - gaps
+          - collect-status
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collector
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COLLECT_MAX_MINUTES: "320"
+      COLLECT_BN_TFS: "1d,4h,1h"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Decide the mode
+        id: m
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "40 */4 * * *" ]; then
+              echo "mode=gaps" >> "$GITHUB_OUTPUT"
+            else
+              echo "mode=collect" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get the stores and the gap file
+        run: |
+          gh release download store --pattern "store_*.jsonl.gz" --pattern "gaps.json" --repo "$GITHUB_REPOSITORY" || true
+          for f in tvl_raw.jsonl futures_list.json; do
+            gh release download data --pattern "$f" --repo "$GITHUB_REPOSITORY" || true
+          done
+          ls -l
+
+      - name: Run
+        run: |
+          set -o pipefail
+          python -u tvl_backtest.py "${{ steps.m.outputs.mode }}" | tee "collect_${{ steps.m.outputs.mode }}.log"
+
+      - name: Show the result on the run page
+        if: always()
+        run: |
+          for f in collect_*.log; do
+            if [ -f "$f" ]; then
+              echo "## $f" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              head -c 900000 "$f" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Publish the stores and the gap file in the release called store
+        if: always()
+        run: |
+          gh release view store --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create store --repo "$GITHUB_REPOSITORY" --title "Daily data store" --notes "Compressed stores, the gap file and run logs of the daily collector"
+          for f in store_*.jsonl.gz gaps.json collect_*.log; do
+            if [ -f "$f" ]; then gh release upload store "$f" --clobber --repo "$GITHUB_REPOSITORY"; fi
+          done
