@@ -24,6 +24,11 @@
 #                          best stop chosen before 2024 and checked after 2024
 #   leverage            -> futures short A portfolio: best leverage, margin share, max positions and exit rule,
 #                          with reward/risk, profit factor, liquidations, drawdown (funding real or assumed)
+#   collect             -> DAILY COLLECTOR: appends new periods of every dataset (TVL, prices, CoinMarketCap,
+#                          Binance candles 1d/4h/1h and more, funding) to store_*.jsonl.gz, retries, keeps a gap file
+#   gaps                -> only retry the open gaps in gaps.json (run it every few hours); alternatives fill after
+#                          repeated failure and are labelled A; a later primary value replaces them (label P)
+#   collect-status      -> report of the stores and the gap file
 #   exits               -> short A exit rules: none, stop, trailing stop, target and combinations (leverage 1x),
 #                          conservative and optimistic fills, before/after 2024, all coins and futures coins
 #   stability           -> time split (before/after 2024), same-day excess and size groups for every signal
@@ -37,6 +42,7 @@
 import collections
 import csv
 import datetime
+import gzip
 import io
 import json
 import math
@@ -80,9 +86,9 @@ if not os.path.isdir(OUT_DIR):
 SKIP_KEYS = ("staking", "pool2", "borrowed", "treasury", "vesting", "offers")
 
 
-def get_json(url):
+def get_json(url, tries=6):
     last = None
-    for k in range(6):
+    for k in range(tries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=60) as r:
@@ -1635,7 +1641,7 @@ def get_bytes(url):
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
-            if e.code == 404:
+            if e.code == 404 or (e.code == 403 and "data.binance.vision" in url):
                 return None
             last = e
             time.sleep(2 * (k + 1))
@@ -2709,6 +2715,565 @@ def short_extra(recs, fut):
     print("Saved: " + path)
 
 
+# ======================= DAILY COLLECTOR =======================
+COL_TFS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200,
+           "4h": 14400, "6h": 21600, "8h": 28800, "12h": 43200, "1d": 86400}
+COL_BN_TFS = [x for x in os.environ.get("COLLECT_BN_TFS", "1d,4h,1h").split(",") if x in COL_TFS]
+COL_MAX_MIN = float(os.environ.get("COLLECT_MAX_MINUTES", "300"))
+COL_TRIES = 3                  # attempts for one request inside one run
+COL_SLEEP = 2.0                # base pause between those attempts (seconds)
+COL_ALT_AFTER_ATTEMPTS = 6     # gap attempts (all runs) before an alternative source may fill the gap
+COL_ALT_AFTER_HOURS = 36       # or the gap age in hours
+COL_GIVEUP_DAYS = 30           # a gap older than this is closed (alternative values stay, label A)
+COL_CHECKPOINT = 100           # save after this many keys
+COL_TAIL_DAYS = 3              # a series whose last value is older than this (in days) is treated as ended
+COL_START = {"default": 1514764800, "bn": 1567296000}   # 2018-01-01 and 2019-09-01 (UTC)
+
+COL_DS = {
+    "tvl": {"dt": 86400, "snap": True, "lag": 7200, "alts": [], "ret": None, "start": "default"},
+    "px_dl": {"dt": 86400, "snap": True, "lag": 7200, "alts": ["cmc"], "ret": None, "start": "default"},
+    "cmc": {"dt": 86400, "snap": True, "lag": 7200, "alts": [], "ret": None, "start": "default"},
+    "funding": {"dt": 86400, "snap": False, "lag": 0, "alts": [], "ret": None, "start": "bn", "monthly": True},
+}
+for _tf in COL_TFS:
+    COL_DS["bn_fut_" + _tf] = {"dt": COL_TFS[_tf], "snap": False, "lag": 21600, "alts": ["bn_spot_" + _tf],
+                               "ret": None, "start": "bn"}
+    COL_DS["bn_spot_" + _tf] = {"dt": COL_TFS[_tf], "snap": False, "lag": 21600, "alts": [], "ret": None, "start": "bn"}
+
+
+def col_now():
+    return int(time.time())
+
+
+def col_latest(cfg, now):
+    dt = cfg["dt"]
+    if cfg.get("monthly"):
+        d = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+        ms = datetime.date(d.year, d.month, 1)
+        return (ms.toordinal() - 719163) * 86400 - dt
+    t = ((now - cfg["lag"]) // dt) * dt
+    return t if cfg["snap"] else t - dt
+
+
+def col_store_path(ds):
+    return os.path.join(OUT_DIR, "store_%s.jsonl.gz" % ds)
+
+
+def col_store_load(ds):
+    recs = {}
+    path = col_store_path(ds)
+    if os.path.exists(path):
+        with gzip.open(path, "rt") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                recs[r["k"]] = r
+    return recs
+
+
+def col_store_save(ds, recs):
+    path = col_store_path(ds)
+    tmp = path + ".tmp"
+    with gzip.open(tmp, "wt") as f:
+        for r in recs.values():
+            f.write(json.dumps(r, separators=(",", ":")) + "\n")
+    os.replace(tmp, path)
+
+
+def col_store(ds, stores):
+    if ds not in stores:
+        stores[ds] = col_store_load(ds)
+    return stores[ds]
+
+
+def col_save(stores, gaps):
+    for ds in list(stores.get("_dirty", set())):
+        col_store_save(ds, stores[ds])
+    stores["_dirty"] = set()
+    path = os.path.join(OUT_DIR, "gaps.json")
+    gaps["closed"] = gaps["closed"][-500:]
+    gaps["updated"] = col_now()
+    with open(path + ".tmp", "w") as f:
+        json.dump(gaps, f)
+    os.replace(path + ".tmp", path)
+
+
+def col_gaps_load():
+    path = os.path.join(OUT_DIR, "gaps.json")
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                g = json.load(f)
+            g.setdefault("open", [])
+            g.setdefault("closed", [])
+            return g
+        except Exception:
+            pass
+    return {"open": [], "closed": []}
+
+
+def ser_new(key, dt):
+    return {"k": key, "t0": None, "dt": dt, "v": [], "q": ""}
+
+
+def ser_last(rec):
+    if not rec or rec["t0"] is None:
+        return None
+    q = rec["q"]
+    for i in range(len(q) - 1, -1, -1):
+        if q[i] != "-":
+            return rec["t0"] + i * rec["dt"]
+    return None
+
+
+def ser_get(rec, ts):
+    if not rec or rec["t0"] is None:
+        return None, "-"
+    i = (ts - rec["t0"]) // rec["dt"]
+    if i < 0 or i >= len(rec["v"]):
+        return None, "-"
+    return rec["v"][i], rec["q"][i]
+
+
+def ser_set_many(rec, items):
+    if not items:
+        return
+    dt = rec["dt"]
+    tss = sorted(items)
+    if rec["t0"] is None:
+        rec["t0"] = tss[0]
+    if tss[0] < rec["t0"]:
+        shift = (rec["t0"] - tss[0]) // dt
+        rec["v"] = [None] * shift + rec["v"]
+        rec["q"] = "-" * shift + rec["q"]
+        rec["t0"] = tss[0]
+    last_idx = (tss[-1] - rec["t0"]) // dt
+    if last_idx >= len(rec["v"]):
+        n = last_idx + 1 - len(rec["v"])
+        rec["v"].extend([None] * n)
+        rec["q"] += "-" * n
+    q = list(rec["q"])
+    for ts, (v, c) in items.items():
+        i = (ts - rec["t0"]) // dt
+        rec["v"][i] = v
+        q[i] = c
+    rec["q"] = "".join(q)
+
+
+def ranges_from_ts(tss, dt):
+    out = []
+    for ts in sorted(set(tss)):
+        if out and ts - out[-1][1] == dt:
+            out[-1][1] = ts
+        else:
+            out.append([ts, ts])
+    return out
+
+
+def ranges_points(ranges, dt):
+    for a, b in ranges:
+        for ts in range(a, b + 1, dt):
+            yield ts
+
+
+def col_gap_add(gaps, ds, key, missing, err, now):
+    if not missing:
+        return
+    dt = COL_DS[ds]["dt"]
+    for g in gaps["open"]:
+        if g["ds"] == ds and g["key"] == key:
+            g["ranges"] = ranges_from_ts(list(ranges_points(g["ranges"], dt)) + list(missing), dt)
+            if err:
+                g["last_error"] = err
+            return
+    ranges = ranges_from_ts(missing, dt)
+    ret = COL_DS[ds].get("ret")
+    gaps["open"].append({"ds": ds, "key": key, "ranges": ranges, "first_seen": now, "attempts": 0,
+                         "last_try": None, "last_error": err or "",
+                         "deadline": (ranges[0][0] + ret * 86400) if ret else None})
+
+
+def col_try(fn):
+    last = ""
+    for k in range(COL_TRIES):
+        try:
+            return fn(), None
+        except Exception as e:
+            last = str(e)[:200]
+            if COL_SLEEP:
+                time.sleep(COL_SLEEP * (k + 1))
+    return None, last
+
+
+# ---- fetchers: each returns {timestamp: value} for the periods in [ts_from, ts_to] (empty dict if the source has none)
+def fx_tvl(key, ts_from, ts_to, ctx):
+    tv = {}
+    for slug in ctx["groups"][key]["slugs"]:
+        for day, v in protocol_tvl_days(slug).items():
+            tv[day] = tv.get(day, 0.0) + v
+        time.sleep(SLEEP)
+    return dict((d * 86400, float(int(v))) for d, v in tv.items() if v > 0 and ts_from <= d * 86400 <= ts_to)
+
+
+def fx_px_dl(key, ts_from, ts_to, ctx):
+    pr = coin_price_days(key, ts_from // 86400)
+    return dict((d * 86400, float("%.8g" % v)) for d, v in pr.items() if v > 0 and ts_from <= d * 86400 <= ts_to)
+
+
+def fx_cmc(key, ts_from, ts_to, ctx):
+    days = cmc_days(key, ts_from // 86400, ts_to // 86400)
+    out = {}
+    for d, (cl, mc) in days.items():
+        ts = d * 86400
+        if ts_from <= ts <= ts_to and (cl or mc):
+            out[ts] = [float("%.8g" % cl) if cl else None, float("%.8g" % mc) if mc else None]
+    return out
+
+
+def bn_parse_klines(data, ts_from, ts_to):
+    out = {}
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    for nm in zf.namelist():
+        for line in zf.read(nm).decode("utf-8", "replace").splitlines():
+            p = line.strip().split(",")
+            if len(p) < 6 or not p[0].isdigit():
+                continue
+            t = int(p[0])
+            t = t // 1000000 if t > 10 ** 14 else t // 1000
+            if ts_from <= t <= ts_to:
+                out[t] = [float("%.8g" % float(p[1])), float("%.8g" % float(p[2])), float("%.8g" % float(p[3])),
+                          float("%.8g" % float(p[4])), float("%.8g" % float(p[5]))]
+    return out
+
+
+def bn_months(d0, d1):
+    cur = datetime.date(d0.year, d0.month, 1)
+    while cur <= d1:
+        nxt = datetime.date(cur.year + (cur.month // 12), cur.month % 12 + 1, 1)
+        yield cur, nxt - datetime.timedelta(days=1)
+        cur = nxt
+
+
+def fx_bn(market, tf, sym, ts_from, ts_to):
+    utc = datetime.timezone.utc
+    d0 = datetime.datetime.fromtimestamp(ts_from, utc).date()
+    d1 = datetime.datetime.fromtimestamp(ts_to, utc).date()
+    today = datetime.datetime.fromtimestamp(col_now(), utc).date()
+    this_month = datetime.date(today.year, today.month, 1)
+    prev_month = datetime.date(this_month.year - (1 if this_month.month == 1 else 0),
+                               12 if this_month.month == 1 else this_month.month - 1, 1)
+    out = {}
+    base = "%s/data/%s" % (S3_BASE, market)
+    for ms, me in bn_months(d0, d1):
+        used_monthly = False
+        if ms >= d0 and me <= d1 and ms < this_month:
+            url = "%s/monthly/klines/%s/%s/%s-%s-%04d-%02d.zip" % (base, sym, tf, sym, tf, ms.year, ms.month)
+            data = get_bytes(url)
+            if data is not None:
+                out.update(bn_parse_klines(data, ts_from, ts_to))
+                used_monthly = True
+            elif ms < prev_month:
+                continue
+        if used_monthly:
+            continue
+        day = max(ms, d0)
+        last = min(me, d1)
+        while day <= last:
+            url = "%s/daily/klines/%s/%s/%s-%s-%s.zip" % (base, sym, tf, sym, tf, day.isoformat())
+            data = get_bytes(url)
+            if data is not None:
+                out.update(bn_parse_klines(data, ts_from, ts_to))
+            day += datetime.timedelta(days=1)
+    return out
+
+
+def fx_funding(sym, ts_from, ts_to, ctx):
+    utc = datetime.timezone.utc
+    d0 = datetime.datetime.fromtimestamp(ts_from, utc).date()
+    d1 = datetime.datetime.fromtimestamp(ts_to, utc).date()
+    out = {}
+    for ms, me in bn_months(d0, d1):
+        url = "%s/data/futures/um/monthly/fundingRate/%s/%s-fundingRate-%04d-%02d.zip" % (S3_BASE, sym, sym, ms.year, ms.month)
+        data = get_bytes(url)
+        if data is None:
+            continue
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        for nm in zf.namelist():
+            for line in zf.read(nm).decode("utf-8", "replace").splitlines():
+                parts = line.strip().split(",")
+                if len(parts) < 3 or not parts[0].isdigit():
+                    continue
+                ts = (int(parts[0]) // 86400000) * 86400
+                if ts_from <= ts <= ts_to:
+                    out[ts] = out.get(ts, 0.0) + float(parts[-1])
+    return out
+
+
+COL_FETCH = {"tvl": fx_tvl, "px_dl": fx_px_dl, "cmc": fx_cmc, "funding": fx_funding}
+for _tf in COL_TFS:
+    COL_FETCH["bn_fut_" + _tf] = (lambda t: (lambda key, a, b, ctx: fx_bn("futures/um", t, key, a, b)))(_tf)
+    COL_FETCH["bn_spot_" + _tf] = (lambda t: (lambda key, a, b, ctx: fx_bn("spot", t, key, a, b)))(_tf)
+
+
+def col_bn_symbols(ctx):
+    if "bn_syms" in ctx:
+        return ctx["bn_syms"]
+    fut = load_futures()
+    raw_path = os.path.join(OUT_DIR, "tvl_raw.jsonl")
+    bases = eligible_bases(load_cache(raw_path), fut) if (fut and os.path.exists(raw_path)) else None
+    prefs, keys0 = s3_list("data/futures/um/monthly/klines/", "/")
+    syms = [p.rstrip("/").split("/")[-1] for p in prefs]
+    syms = [x for x in syms if re.match(r"^[A-Z0-9]+USDT$", x)]
+    pick = []
+    for sy in syms:
+        b = sy[:-4]
+        names = [b]
+        m2 = re.match(r"^(?:1000000|100000|10000|1000|1M)(.+)$", b)
+        if m2:
+            names.append(m2.group(1))
+        if bases is None or any(n in bases for n in names):
+            pick.append(sy)
+    ctx["bn_syms"] = pick
+    return pick
+
+
+def col_keys(ds, ctx):
+    if ctx.get("keys") and ds in ctx["keys"]:
+        return ctx["keys"][ds]
+    if ds in ("tvl", "px_dl"):
+        return ctx["ids"]
+    if ds == "cmc":
+        return sorted(set(g["cmc"] for g in ctx["groups"].values() if g.get("cmc")))
+    return col_bn_symbols(ctx)
+
+
+def col_ctx():
+    ids, groups = load_groups()
+    return {"ids": ids, "groups": groups}
+
+
+def col_enabled():
+    env = os.environ.get("COLLECT_DATASETS")
+    if env:
+        return [x for x in env.split(",") if x in COL_DS]
+    out = ["cmc", "px_dl", "tvl"]
+    out += ["bn_spot_" + t for t in COL_BN_TFS]
+    out += ["bn_fut_" + t for t in COL_BN_TFS]
+    out.append("funding")
+    return out
+
+
+def col_alt_value(ds, key, ts, ctx, stores):
+    # an alternative value is taken only from a PRIMARY (label P) point of the alternative dataset
+    for alt in COL_DS[ds]["alts"]:
+        if ds == "px_dl" and alt == "cmc":
+            cid = (ctx["groups"].get(key) or {}).get("cmc")
+            if not cid:
+                continue
+            v, q = ser_get(col_store(alt, stores).get(cid), ts)
+            if q == "P" and v and v[0]:
+                return v[0]
+        elif alt.startswith("bn_spot_"):
+            v, q = ser_get(col_store(alt, stores).get(key), ts)
+            if q == "P" and v is not None:
+                return v
+    return None
+
+
+def col_collect_ds(ds, ctx, stores, gaps, deadline, log):
+    cfg = COL_DS[ds]
+    dt = cfg["dt"]
+    recs = col_store(ds, stores)
+    now = col_now()
+    latest = col_latest(cfg, now)
+    fetch = COL_FETCH[ds]
+    keys = col_keys(ds, ctx)
+    start = ctx.get("start") or COL_START[cfg["start"]]
+    tail_periods = max(COL_TAIL_DAYS, COL_TAIL_DAYS * 86400 // dt)
+    new_pts = 0
+    n = 0
+    for key in keys:
+        if time.time() > deadline:
+            log("[%s] time budget reached after %d keys" % (ds, n))
+            break
+        n += 1
+        rec = recs.get(key)
+        last = ser_last(rec)
+        if rec and rec.get("ended") and now - rec.get("chk", 0) < 7 * 86400:
+            continue
+        ts_from = ((last + dt) if last is not None else start) // dt * dt
+        if ts_from > latest:
+            continue
+        got, err = col_try(lambda: fetch(key, ts_from, latest, ctx))
+        if err is not None:
+            span = (latest - ts_from) // dt + 1
+            if span <= 2000 or last is not None:
+                col_gap_add(gaps, ds, key, list(range(ts_from, latest + 1, dt)), err, now)
+            else:
+                col_gap_add(gaps, ds, key, list(range(latest - 1999 * dt, latest + 1, dt)), err, now)
+            continue
+        if rec is None and got:
+            rec = ser_new(key, dt)
+            recs[key] = rec
+        if not got:
+            if rec is not None and last is not None:
+                if (latest - last) // dt <= tail_periods:
+                    col_gap_add(gaps, ds, key, list(range(last + dt, latest + 1, dt)), "source returned nothing new", now)
+                else:
+                    rec["ended"] = True
+                    rec["chk"] = now
+                    stores.setdefault("_dirty", set()).add(ds)
+            elif rec is None:
+                recs[key] = {"k": key, "t0": None, "dt": dt, "v": [], "q": "", "ended": True, "chk": now}
+                stores.setdefault("_dirty", set()).add(ds)
+            else:
+                rec["chk"] = now
+                stores.setdefault("_dirty", set()).add(ds)
+            continue
+        tss = sorted(got)
+        ser_set_many(rec, dict((ts, (got[ts], "P")) for ts in tss))
+        new_pts += len(tss)
+        stores.setdefault("_dirty", set()).add(ds)
+        grid_start = ts_from if last is not None else tss[0]
+        missing = [ts for ts in range(grid_start, tss[-1] + 1, dt) if ts not in got]
+        if (latest - tss[-1]) // dt <= tail_periods:
+            missing += list(range(tss[-1] + dt, latest + 1, dt))
+            rec.pop("ended", None)
+        else:
+            rec["ended"] = True
+            rec["chk"] = now
+        # points of the grid that are already stored with a value are not gaps
+        missing = [ts for ts in missing if ser_get(rec, ts)[1] == "-"]
+        col_gap_add(gaps, ds, key, missing, "", now)
+        if n % COL_CHECKPOINT == 0:
+            col_save(stores, gaps)
+    log("[%s] keys %d, new points %d" % (ds, n, new_pts))
+
+
+def col_process_gaps(ctx, stores, gaps, deadline, log):
+    now = col_now()
+    filled = 0
+    alt_filled = 0
+    closed = 0
+    items = sorted(gaps["open"], key=lambda g: (g.get("deadline") or 10 ** 12, g["first_seen"]))
+    for g in items:
+        if time.time() > deadline:
+            log("[gaps] time budget reached")
+            break
+        ds = g["ds"]
+        cfg = COL_DS[ds]
+        dt = cfg["dt"]
+        key = g["key"]
+        recs = col_store(ds, stores)
+        rec = recs.get(key)
+        if rec is None:
+            rec = ser_new(key, dt)
+            recs[key] = rec
+        a = min(r[0] for r in g["ranges"])
+        b = max(r[1] for r in g["ranges"])
+        g["attempts"] += 1
+        g["last_try"] = now
+        got, err = col_try(lambda: COL_FETCH[ds](key, a, b, ctx))
+        if err is not None:
+            g["last_error"] = err
+            got = {}
+        else:
+            g["last_error"] = ""
+        want = set(ranges_points(g["ranges"], dt))
+        items_p = dict((ts, (got[ts], "P")) for ts in got if ts in want)
+        if items_p:
+            ser_set_many(rec, items_p)
+            filled += len(items_p)
+            stores.setdefault("_dirty", set()).add(ds)
+        remaining = sorted(ts for ts in want if ts not in items_p)
+        age_h = (now - g["first_seen"]) / 3600.0
+        if remaining and (g["attempts"] >= COL_ALT_AFTER_ATTEMPTS or age_h >= COL_ALT_AFTER_HOURS) and cfg["alts"]:
+            alt_items = {}
+            for ts in remaining:
+                if ser_get(rec, ts)[1] == "A":
+                    continue
+                v = col_alt_value(ds, key, ts, ctx, stores)
+                if v is not None:
+                    alt_items[ts] = (v, "A")
+            if alt_items:
+                ser_set_many(rec, alt_items)
+                alt_filled += len(alt_items)
+                stores.setdefault("_dirty", set()).add(ds)
+        if not remaining:
+            gaps["open"].remove(g)
+            gaps["closed"].append({"ds": ds, "key": key, "first_seen": g["first_seen"], "closed": now,
+                                   "attempts": g["attempts"], "how": "primary"})
+            closed += 1
+            continue
+        g["ranges"] = ranges_from_ts(remaining, dt)
+        if age_h >= COL_GIVEUP_DAYS * 24:
+            still = [ts for ts in remaining if ser_get(rec, ts)[1] == "-"]
+            gaps["open"].remove(g)
+            gaps["closed"].append({"ds": ds, "key": key, "first_seen": g["first_seen"], "closed": now,
+                                   "attempts": g["attempts"], "how": "gave up (%d points still empty, rest alternative)" % len(still)})
+            closed += 1
+    log("[gaps] open %d, filled by primary %d points, filled by alternative %d points, closed %d" %
+        (len(gaps["open"]), filled, alt_filled, closed))
+
+
+def col_run(mode, ctx=None, log=None):
+    t0 = time.time()
+    deadline = t0 + COL_MAX_MIN * 60
+    lines = []
+
+    def lg(msg):
+        lines.append(msg)
+        print(msg, flush=True)
+    stores = {"_dirty": set()}
+    gaps = col_gaps_load()
+    if ctx is None:
+        ctx = col_ctx()
+    if mode == "collect":
+        for ds in col_enabled():
+            col_collect_ds(ds, ctx, stores, gaps, deadline, lg)
+            col_save(stores, gaps)
+        col_process_gaps(ctx, stores, gaps, deadline, lg)
+    else:
+        col_process_gaps(ctx, stores, gaps, deadline, lg)
+    col_save(stores, gaps)
+    lg("done in %.0f seconds" % (time.time() - t0))
+    return lines
+
+
+def col_status():
+    gaps = col_gaps_load()
+    print("")
+    print("COLLECTOR STATUS | open gaps: %d | closed (kept): %d" % (len(gaps["open"]), len(gaps["closed"])))
+    for ds in sorted(COL_DS):
+        path = col_store_path(ds)
+        if not os.path.exists(path):
+            continue
+        recs = col_store_load(ds)
+        npts = 0
+        nalt = 0
+        last = 0
+        for r in recs.values():
+            npts += sum(1 for c in r["q"] if c != "-")
+            nalt += r["q"].count("A")
+            lt = ser_last(r)
+            if lt and lt > last:
+                last = lt
+        print("%-14s keys %5d | points %9d | alternative-labelled %6d | newest %s" %
+              (ds, len(recs), npts, nalt, datetime.datetime.fromtimestamp(last, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M") if last else "-"))
+    by = collections.Counter(g["ds"] for g in gaps["open"])
+    if by:
+        print("open gaps by dataset: " + ", ".join("%s:%d" % (k, v) for k, v in by.most_common()))
+        oldest = min(gaps["open"], key=lambda g: g["first_seen"])
+        print("oldest open gap: %s %s since %s, attempts %d, last error: %s" %
+              (oldest["ds"], oldest["key"], datetime.datetime.fromtimestamp(oldest["first_seen"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M"),
+               oldest["attempts"], oldest.get("last_error") or "-"))
+
+
 def main():
     cache_path = os.path.join(OUT_DIR, "tvl_cache.jsonl")
     mcap_path = os.path.join(OUT_DIR, "tvl_mcap.jsonl")
@@ -2720,6 +3285,12 @@ def main():
         return
     if mode == "futures":
         futures_build(os.path.join(OUT_DIR, FUT_FILE_NAME))
+        return
+    if mode in ("collect", "gaps"):
+        col_run(mode)
+        return
+    if mode == "collect-status":
+        col_status()
         return
     if mode == "coverage":
         coverage_mode()
